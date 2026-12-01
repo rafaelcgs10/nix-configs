@@ -27,7 +27,7 @@
     pkgs.qalculate-qt
     pkgs.chromium
     pkgs.koreader
-    pkgs.zotero
+    # pkgs.zotero
     pkgs.simple-scan
     pkgs.snapshot
     pkgs.thunderbird
