@@ -72,7 +72,6 @@
     agenix = {
       url = "github:ryantm/agenix";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.home-manager.follows = "home-manager";
     };
   };
 
@@ -142,6 +141,16 @@
         home-manager.useUserPackages = true;
         home-manager.backupFileExtension = "backup";
         home-manager.extraSpecialArgs = mkHomeArgs system;
+        # Stylix's home module adds nixpkgs.overlays, which useGlobalPkgs
+        # ignores and home-manager warns about. Stylix's NixOS module turns
+        # them off itself; these hosts import only the home module.
+        home-manager.sharedModules = [
+          ({ lib, options, ... }: {
+            config = lib.optionalAttrs (options ? stylix) {
+              stylix.overlays.enable = false;
+            };
+          })
+        ];
         home-manager.users.rafael = {
           imports = homeModules;
         };
@@ -179,7 +188,7 @@
                 "krita"
                 "lollypop"
                 "ludusavi"
-                "melonDS"
+                "melonds"
                 "obs-studio"
                 "pcsx2"
                 "pinentry-qt"

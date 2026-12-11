@@ -5,7 +5,7 @@
 # (xenia writes its config, log and content there).
 # Update: https://github.com/xenia-canary/xenia-canary-releases/releases,
 #   nix hash file xenia_canary_linux.tar_.xz
-{ lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper, lz4, xorg, fontconfig
+{ lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper, lz4, libx11, libxcb, fontconfig
 , gtk3, zlib, pango, harfbuzz, atk, cairo, gdk-pixbuf, glib, SDL2, alsa-lib
 , vulkan-loader }:
 stdenv.mkDerivation {
@@ -19,7 +19,7 @@ stdenv.mkDerivation {
   sourceRoot = ".";
   nativeBuildInputs = [ autoPatchelfHook makeWrapper ];
   buildInputs = [
-    lz4 xorg.libX11 xorg.libxcb fontconfig gtk3 zlib pango harfbuzz atk cairo
+    lz4 libx11 libxcb fontconfig gtk3 zlib pango harfbuzz atk cairo
     gdk-pixbuf glib SDL2 alsa-lib stdenv.cc.cc.lib
   ];
   installPhase = ''

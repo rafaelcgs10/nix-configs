@@ -621,7 +621,7 @@ in
     pkgs.blastem     # megadrive: "BlastEm (Standalone)"
     pkgs.simple64    # n64: "simple64 (Standalone)"
     pkgs.rmg         # n64: "Rosalie's Mupen GUI (Standalone)"
-    pkgs.melonDS     # nds: "melonDS (Standalone)"
+    pkgs.melonds     # nds: "melonDS (Standalone)"
     pkgs.desmume     # nds: "DeSmuME (Standalone)"
     pkgs.mednafen    # gb gbc gba snes mastersystem psx: "Mednafen (Standalone)"
     pkgs.ares        # gb gbc gba snes mastersystem psx: "ares (Standalone)"

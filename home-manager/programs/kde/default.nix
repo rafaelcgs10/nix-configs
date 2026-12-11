@@ -370,7 +370,17 @@ in
       "text/html" "application/xhtml+xml" "x-scheme-handler/http"
       "x-scheme-handler/https" "x-scheme-handler/about"
       "x-scheme-handler/unknown"
-    ];
+    ]
+    # Claude Code writes this .desktop file itself (its Exec is the current
+    # store path) and registers it at startup with `xdg-mime default`.
+    // for "claude-code-url-handler.desktop" [ "x-scheme-handler/claude-cli" ];
+
+  # Apps rewrite mimeapps.list in place (Claude Code at every start, KDE's
+  # "Open with" dialog), which turns home-manager's symlink into a regular
+  # file; with an old mimeapps.list.backup already there, activation then
+  # failed outright. Overwrite it instead: this declaration is the source
+  # of truth, and anything worth keeping belongs above.
+  xdg.configFile."mimeapps.list".force = true;
 
   xdg.configFile."autostart/synology-drive.desktop".text = ''
     [Desktop Entry]
