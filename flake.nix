@@ -2,7 +2,7 @@
   description = "Rafael's NixOS and Home Manager configurations";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     nixpkgs2511.url = "github:NixOS/nixpkgs/nixos-25.11";
 
@@ -14,7 +14,7 @@
     winapps.url = "github:winapps-org/winapps/main";
 
     home-manager = {
-      url = "github:nix-community/home-manager/release-26.05";
+      url = "github:nix-community/home-manager/release-26.11";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -40,7 +40,7 @@
     # Stylix: system-wide base16 theming (Catppuccin Mocha) across supported programs
     # (neovim, fzf, tmux, gtk, qt, btop, fuzzel, opencode, ...).
     stylix = {
-      url = "github:nix-community/stylix/release-26.05";  # match home-manager
+      url = "github:nix-community/stylix/release-26.11";  # match home-manager
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -157,13 +157,13 @@
       };
 
       plasmaUnstableModule = { ... }: {
-        # KDE Plasma from nixpkgs-unstable (Plasma 6.8 vs 6.6 on the stable
-        # release): swap the whole kdePackages set (Plasma, Frameworks, Gear
-        # and its Qt 6) for unstable's, which is on the binary cache, and use
-        # unstable's plasma6 NixOS module with it. The stable module lists
-        # kwin-x11, which 6.8 no longer has (no X11 session), and lacks 6.8's
-        # Union style; otherwise the two are the same (checked 2026-11-26).
-        # Packages outside kdePackages keep stable Qt.
+        # KDE Plasma from nixpkgs-unstable, so new Plasma releases arrive
+        # as soon as unstable has them (on 26.11 both had Plasma 6.8.4 at
+        # 2026-12-11; chosen to keep it anyway): swap the whole kdePackages
+        # set (Plasma, Frameworks, Gear and its Qt 6) for unstable's, which is
+        # on the binary cache, and use unstable's plasma6 NixOS module with
+        # it, so module and packages match. Packages outside kdePackages keep
+        # stable Qt.
         disabledModules = [ "services/desktop-managers/plasma6.nix" ];
         imports = [ "${inputs.nixpkgs-unstable}/nixos/modules/services/desktop-managers/plasma6.nix" ];
         #
@@ -198,8 +198,7 @@
                 # stable Qt 6 apps: Plasma's Qt plugins (KDE style, colours,
                 # file dialog) are built for unstable's newer Qt, which an
                 # older Qt refuses to load, so these would look and pick
-                # files unlike the rest of the desktop. (simple64 is gone
-                # from unstable and stays on stable.)
+                # files unlike the rest of the desktop.
                 "anki"
                 "calibre"
                 "dolphin-emu"

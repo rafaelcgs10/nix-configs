@@ -127,7 +127,7 @@ in
     pkgs.texlab
     pkgs.nodejs
     # (pkgs.texlive.combine { inherit (pkgs.texlive) scheme-small wrapfig capt-of; })
-    pkgs.texlive.combined.scheme-full
+    pkgs.texliveFull
     # pkgs.python311Packages.pygments
     pkgs.go
     pkgs.cmake
@@ -163,7 +163,7 @@ in
     beam.erlang # erl, dialyzer, observer, typer
     beam.rebar3
     elixir-ls # LSP for Doom (lang elixir +lsp); also ships elixir-debug-adapter
-  ] ++ lib.optionals pkgs.stdenv.isLinux [
+  ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
     # File-change notifications for Elixir's file_system library: elixir-ls,
     # `mix test --stale` watchers and Phoenix live reload use it on Linux.
     pkgs.inotify-tools

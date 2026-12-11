@@ -20,7 +20,7 @@
   networking.hostName = "wsl";
 
   nix.settings = {
-    experimental-features = "nix-command flakes";
+    experimental-features = [ "nix-command" "flakes" ];
     auto-optimise-store = true;
     trusted-users = [ "root" "rafael" ];
     # Same binary cache as the other hosts (affinity-nix); harmless here.

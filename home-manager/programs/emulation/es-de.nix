@@ -5,15 +5,15 @@
 # there; /nix, /home, /run and /dev are bound, so Nix-installed emulators,
 # Vulkan and controllers work from inside it.
 #
-# Update: pick the x64 AppImage link from
-# https://gitlab.com/es-de/emulationstation-de/-/releases, then
-#   nix store prefetch-file <url>
+# Update: set version to the one on https://es-de.org (downloads moved from
+# GitLab to packages.es-de.org in late 2026), then
+#   nix store prefetch-file https://packages.es-de.org/release/<version>/ES-DE_x64.AppImage
 { lib, appimageTools, fetchurl }:
 let
   pname = "es-de";
   version = "3.5.0";
   src = fetchurl {
-    url = "https://gitlab.com/es-de/emulationstation-de/-/package_files/357718352/download";
+    url = "https://packages.es-de.org/release/${version}/ES-DE_x64.AppImage";
     hash = "sha256-q8KZmhI4X4V3W9P5hvqJHHa2nfN5H3wS5MeDzzw2MPU=";
     name = "ES-DE_x64-${version}.AppImage";
   };

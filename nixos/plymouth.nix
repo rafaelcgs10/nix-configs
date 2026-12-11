@@ -44,9 +44,9 @@
   # messages — exactly the ones worth seeing. 4 keeps `err` visible.
   boot.consoleLogLevel = 4;
 
-  # Hide the initrd's own chatter; failures there still surface via the
-  # escape hatches below.
-  boot.initrd.verbose = false;
+  # The initrd is systemd's (26.11 removed the scripted one, and with it
+  # boot.initrd.verbose); its chatter is hidden by the rd.* parameters above,
+  # and failures still surface via the escape hatches below.
 
   # NOTE: boot.loader.timeout is intentionally NOT set to 0 here (the wiki
   # suggests it). Keeping the menu reachable is what lets you boot a previous

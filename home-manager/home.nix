@@ -269,7 +269,7 @@ in {
     pkgs.k9s
     pkgs.xclip
     pkgs.languagetool
-    pkgs.ltex-ls
+    pkgs.ltex-ls-plus  # ltex-ls was archived upstream (removed in 26.11)
     pkgs.ffmpeg
     # pkgs.whisper-ctranslate2
     pkgs.gcalcli

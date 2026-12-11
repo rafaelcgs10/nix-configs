@@ -20,7 +20,7 @@ in {
   environment.pathsToLink = [ "/libexec" ]; # links /libexec from derivations to /run/current-system/sw
 
   nix.settings.auto-optimise-store = true;
-  nix.settings.experimental-features = "nix-command flakes";
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
   # Binary cache for affinity-nix (Affinity on Wine) — avoids building a
   # patched wine locally.
@@ -232,9 +232,7 @@ in {
   nix.settings.max-free = 20 * 1024 * 1024 * 1024;
 
   # Cap journald so logs don't grow unbounded (was at 1.9G on bbstation)
-  services.journald.extraConfig = ''
-    SystemMaxUse=500M
-  '';
+  services.journald.settings.Journal.SystemMaxUse = "500M";
 
   services.udisks2 = {
     enable = true;

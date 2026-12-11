@@ -23,10 +23,10 @@
 #     Gambatte, mGBA, Beetle PSX HW): Retro Crisis CRT shaders +
 #     RetroAchievements (log in once in RetroArch: Settings > Achievements).
 #     Alternatives: the other cores below, plus the standalone mednafen, ares,
-#     SameBoy, mGBA, Snes9x and DuckStation.
+#     SameBoy, mGBA and Snes9x.
 #   megadrive n64 nds -> RetroArch cores (BlastEm, Mupen64Plus-Next, melonDS),
-#     alternatives ParaLLEl N64, DeSmuME and the standalone blastem, simple64,
-#     RMG, melonDS, DeSmuME, ares, mednafen.
+#     alternatives ParaLLEl N64, DeSmuME and the standalone blastem, RMG,
+#     melonDS, DeSmuME, ares, mednafen.
 #   ps2 gc wii psp -> RetroArch cores too (LRPS2, Dolphin, PPSSPP), so one
 #     frontend, one input setup and one shader/achievement config cover them;
 #     PCSX2, Dolphin and PPSSPP standalone remain as alternatives. The core
@@ -295,7 +295,6 @@ let
     input_player1_l3 = "1"
     input_player1_r3 = "2"
   '';
-  duckstation = pkgs.callPackage ./duckstation.nix { };
   rpcs3Appimage = pkgs.callPackage ./rpcs3.nix { };
   rpcs3Launch = pkgs.writers.writePython3Bin "rpcs3-launch" { } (builtins.readFile ./rpcs3-launch.py);
   rpcs3 = pkgs.symlinkJoin {
@@ -617,9 +616,7 @@ in
     pkgs.eden        # Switch: "Eden (Standalone)"
     pkgs.ryubing     # Switch: "Ryujinx (Standalone)"
     # Standalone alternatives ES-DE knows by binary name:
-    duckstation      # psx: "DuckStation (Standalone)"
     pkgs.blastem     # megadrive: "BlastEm (Standalone)"
-    pkgs.simple64    # n64: "simple64 (Standalone)"
     pkgs.rmg         # n64: "Rosalie's Mupen GUI (Standalone)"
     pkgs.melonds     # nds: "melonDS (Standalone)"
     pkgs.desmume     # nds: "DeSmuME (Standalone)"
@@ -847,8 +844,6 @@ in
     ".local/share/dolphin-emu/Wii".source = link "${games}/saves/dolphin/Wii";
     ".config/rpcs3/dev_hdd0/home/00000001/savedata".source = link "${games}/saves/rpcs3/savedata";
     ".config/rpcs3/dev_hdd0/home/00000001/trophy".source = link "${games}/saves/rpcs3/trophy";
-    ".local/share/duckstation/memcards".source = link "${games}/saves/duckstation";
-    ".local/share/duckstation/bios".source = link "${games}/bios"; # finds the scph*.bin there
     ".mednafen/sav".source = link "${games}/saves/mednafen";
     ".config/ppsspp/PSP/SAVEDATA".source = link "${games}/saves/ppsspp";
     ".local/share/xemu/xemu/xbox_hdd.qcow2".source = link "${games}/saves/xemu/xbox_hdd.qcow2";
@@ -883,7 +878,7 @@ in
       "$games/bios/ps2" "$games/saves/retroarch" "$games/saves/pcsx2" \
       "$games/saves/dolphin/GC" "$games/saves/dolphin/Wii" \
       "$games/saves/rpcs3/savedata" "$games/saves/rpcs3/trophy" \
-      "$games/saves/duckstation" "$games/saves/mednafen" "$games/saves/ppsspp" \
+      "$games/saves/mednafen" "$games/saves/ppsspp" \
       "$games/saves/xemu" "$games/saves/xenia" "$games/saves/eden" "$games/saves/ryujinx" \
       "$games/bios/xbox" "$games/bios/nds" \
       "$games/states/retroarch" "$games/screenshots"
