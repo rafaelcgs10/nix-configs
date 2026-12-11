@@ -263,21 +263,23 @@ in {
     nameservers = [  "2a07:a8c0::#6e9815.dns.nextdns.io" "45.90.28.0#6e9815.dns.nextdns.io" "45.90.30.0#6e9815.dns.nextdns.io" "2a07:a8c1::#6e9815.dns.nextdns.io" ];
     # nameservers = [  "localhost" ];
   };
-  # DNSSEC is deliberately "allow-downgrade" rather than "true".  Strict
-  # DNSSEC makes resolved validate the chain itself, which means that for an
-  # *unsigned* zone it must first obtain the parent's NSEC/NSEC3 proof that
-  # no DS record exists.  The upstream here does not return that proof, so
-  # under DNSSEC=true every unsigned domain (google.com, github.com,
-  # wikipedia.org, anthropic.com, and most of the web) fails with
-  # "DNSSEC validation failed: no-signature" while signed domains keep
-  # working, which looks exactly like a partial internet outage.  The
-  # downgrade risk this reintroduces is largely covered by DNSOverTLS below:
-  # the channel to the resolver is authenticated by name and encrypted, so
-  # an on-path attacker cannot silently strip the DNSSEC records.
+  # DNSSEC validation is off here: NextDNS (reached only over DNS-over-TLS,
+  # authenticated by name) validates DNSSEC itself, so local validation would
+  # only guard against NextDNS forging answers, and NextDNS rewrites answers
+  # on purpose. Local validation kept breaking:
+  # - "true": every unsigned zone (most of the web) failed with "DNSSEC
+  #   validation failed: no-signature", since NextDNS doesn't return the
+  #   parent's NSEC/NSEC3 proof that no DS exists.
+  # - "allow-downgrade": the rewrites NextDNS makes (SafeSearch turns
+  #   duckduckgo.com and search.brave.com into an unsigned CNAME to
+  #   safe.*) were rejected as forged, so those sites didn't resolve
+  #   (2026-12-11).
+  # Checked 2026-12-11: NextDNS answers SERVFAIL for dnssec-failed.org and
+  # sets the AD flag on signed zones.
   services.resolved = {
     enable = true;
     settings.Resolve = {
-      DNSSEC = "allow-downgrade";
+      DNSSEC = "false";
       Domains = [ "~." ];
       FallbackDNS = [ "1.1.1.1#one.one.one.one" ];
       DNSOverTLS = "true";
