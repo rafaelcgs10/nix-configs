@@ -52,7 +52,7 @@ in
     # request times out ("read tcp ...:445: i/o timeout") until the mount
     # restarts, and folders look empty. Seen 4 times in 2026-11-23..26, each a
     # few minutes after "PM: suspend exit". Upstream fix: rclone PR #9388
-    # (unmerged as of 2026-11-26); drop this once it ships. try-restart does
+    # (unmerged as of 2026-12-17); drop this once it ships. try-restart does
     # nothing when the mount isn't running; sidecars not yet uploaded stay in
     # the VFS cache and go up after the restart. --no-block: this runs inside
     # the resume path (sleep-actions' ExecStop), which must not wait on it.
@@ -64,14 +64,15 @@ in
     home-manager.users.rafael = { pkgsUnstable, ... }: {
       programs.rclone = {
         enable = true;
-        # The rclone home.nix installs on every host, patched so the SMB
-        # backend drops dead connections instead of reusing them (see the
-        # patch header; rebuilt locally). hiPrio: home.nix also puts the
-        # unpatched rclone in home.packages, and this one must win there.
-        # Drop the patch once rclone ships both fixes.
-        package = lib.hiPrio (pkgsUnstable.rclone.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [ ./rclone-smb-dead-connections.patch ];
-        }));
+        # Unstable's rclone, unpatched and from the binary cache: 1.76.1 has
+        # upstream's fix for failed connections going back into the SMB pool
+        # (rclone bc57af44, 2026-12-03), which a local patch carried before
+        # and which then stopped applying. Its other half, rclone PR #9388
+        # (dead *idle* connections after a suspend; open as of 2026-12-17),
+        # is covered by the restart on resume above. Use stable's rclone
+        # once it is >= 1.76.1. hiPrio: home.nix also puts stable's rclone
+        # in home.packages, and this one must win there.
+        package = lib.hiPrio pkgsUnstable.rclone;
         remotes.synology = {
           config = {
             type = "smb";
