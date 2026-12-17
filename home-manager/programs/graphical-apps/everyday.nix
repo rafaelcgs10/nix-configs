@@ -1,5 +1,25 @@
 { pkgs, pkgsUnstable, lib, inputs, ...}:
 
+let
+  # Signal keeps its database key in the Secret Service, stored through
+  # Electron's gnome-libsecret backend (config.json: safeStorageBackend
+  # "gnome_libsecret", from the GNOME/COSMIC days). Under Plasma, Electron
+  # picks kwallet6 instead and can't find the key, so Signal refuses to
+  # open without the flag. KWallet's ksecretd serves the same Secret Service
+  # API, so libsecret keeps working there. nixpkgs dropped signal-desktop's
+  # commandLineArgs and recommends a wrapper; the .desktop entry runs
+  # `signal-desktop` by name, so menus and the scratchpad toggle get it too.
+  signal-desktop = pkgs.symlinkJoin {
+    name = "signal-desktop-libsecret";
+    paths = [ pkgsUnstable.signal-desktop ];
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postBuild = ''
+      wrapProgram $out/bin/signal-desktop \
+        --add-flags --password-store=gnome-libsecret
+    '';
+    inherit (pkgsUnstable.signal-desktop) meta;
+  };
+in
 {
   home.packages = [
     pkgs.vlc
@@ -21,7 +41,7 @@
     pkgs.anki
     pkgs.srandrd
     pkgs.zoom-us              # picks up libpw-v4l2 via global LD_PRELOAD in home.nix
-    pkgsUnstable.signal-desktop
+    signal-desktop            # wrapped above: --password-store=gnome-libsecret
     pkgs.element-desktop
     pkgs.drawio
     pkgs.qalculate-qt
