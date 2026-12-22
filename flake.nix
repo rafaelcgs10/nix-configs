@@ -6,7 +6,9 @@
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     nixpkgs2511.url = "github:NixOS/nixpkgs/nixos-25.11";
 
-    nixpkgs-darktable.url = "github:NixOS/nixpkgs/7eea86e9c4edb957d3fa952f7454e6cbdf1721e5";
+    # base for the local darktable master build (home-manager/programs/
+    # graphical-apps/darktable): a fixed rev, so auto-update never rebuilds it
+    nixpkgs-darktable.url = "github:NixOS/nixpkgs/082643466abda56ec087bdb1279e1e1777d9c5ca";
     nixpkgs-isabelle.url = "github:NixOS/nixpkgs/6a1b486ad3b39263e651cd772b4051cccf218634";
 
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
@@ -26,8 +28,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
-
-    spektrafilm-art-darktable.url = "github:rafaelcgs10/spektrafilm-art-darktable/36778137aac8005f1dfbc175bbd1fa28007c93fb";
 
     # NixOS as a WSL2 distribution (the `wsl` host runs inside the WinApps
     # Windows VM). Every input must be fetchable anonymously: no git+ssh
@@ -109,7 +109,6 @@
           pkgsUnstable = importWithConfig inputs.nixpkgs-unstable;
           pkgsDarktable = importWithConfig inputs.nixpkgs-darktable;
           pkgsIsabelle = importWithConfig inputs.nixpkgs-isabelle;
-          spektrafilmPackages = inputs.spektrafilm-art-darktable.packages.${system};
         };
 
       homeProfiles = {

@@ -1,0 +1,2482 @@
+From ae244962c8d1ccc4cca0809fc1311546ae351e97 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 17:00:32 +0100
+Subject: [PATCH] dcp support on the DNG look engine
+
+---
+ data/kernels/basic.cl         | 173 +++++----
+ src/CMakeLists.txt            |   1 +
+ src/common/colorspaces.c      |  85 +++++
+ src/common/colorspaces.h      |   3 +-
+ src/common/dcp.c              | 700 ++++++++++++++++++++++++++++++++++
+ src/common/dcp.h              | 108 ++++++
+ src/common/iop_profile.c      |   3 +-
+ src/develop/pixelpipe_cache.c |   6 +
+ src/develop/pixelpipe_hb.c    |   2 +
+ src/develop/pixelpipe_hb.h    |  18 +
+ src/develop/wb_illuminant.h   | 121 ++++++
+ src/iop/channelmixerrgb.c     |  75 +---
+ src/iop/colorin.c             | 694 ++++++++++++++++++++++++++-------
+ 13 files changed, 1710 insertions(+), 279 deletions(-)
+ create mode 100644 src/common/dcp.c
+ create mode 100644 src/common/dcp.h
+ create mode 100644 src/develop/wb_illuminant.h
+
+diff --git a/data/kernels/basic.cl b/data/kernels/basic.cl
+index 3c4df4d..6bc1635 100644
+--- a/data/kernels/basic.cl
++++ b/data/kernels/basic.cl
+@@ -1476,13 +1476,84 @@ static float _linear_to_srgb(const float x)
+   return x <= 0.0031308f ? 12.92f * x : 1.055f * dtcl_pow(x, 1.0f / 2.4f) - 0.055f;
+ }
+ 
++// one DNG hue/saturation/value table pass on exposure normalised linear ProPhoto RGB
++static float4 _apply_hsv_table(float4 prophoto_rgb,
++                               const int hue_div,
++                               const int sat_div,
++                               const int val_div,
++                               global const float *table,
++                               const int encoding,
++                               const int keep_highlights)
++{
++  // keep_highlights: pixels above white are looked up at white and keep their
++  // brightness, instead of having the value clipped to 1
++  const float vmax = fmax(prophoto_rgb.x, fmax(prophoto_rgb.y, prophoto_rgb.z));
++  const int rescale = keep_highlights && vmax > 1.0f;
++  if(rescale) prophoto_rgb /= (float4)vmax;
++  float4 hsv = RGB_2_HSV(prophoto_rgb);
++  // encode value for table lookup if needed
++  float v_encoded = hsv.z;
++  if(encoding == 1) // sRGB
++    v_encoded = _linear_to_srgb(clipf(v_encoded));
++
++  // use the encoded value for table lookup
++  float4 hsv_for_lookup = hsv;
++  hsv_for_lookup.z = v_encoded;
++  const float4 correction = _lookup_hsm(hsv_for_lookup, hue_div, sat_div, val_div, table);
++
++  hsv.x += fp32_div(correction.x, 360.0f);
++  hsv.x -= floor(hsv.x); // stay within the 360° hue circle
++  hsv.y = clipf(hsv.y * correction.y);
++
++  float v_corrected = v_encoded * correction.z;
++  if(encoding == 1)  // sRGB
++    v_corrected = _srgb_to_linear(v_corrected);
++  hsv.z = clipf(v_corrected);
++  float4 rgb = HSV_2_RGB(hsv);
++  if(rescale) rgb *= (float4)vmax;
++  return rgb;
++}
++
++// the DNG look stage on XYZ (D50): HueSatMap, then a DCP's LookTable, then
++// the XYZ matrix that hands a DCP's illuminant cast over to color calibration
++static float4 _dng_look(float4 xyz,
++                        const float scale,
++                        const int hue_div, const int sat_div, const int val_div,
++                        global const float *hsm, const int encoding, const int use_hsm,
++                        const int look_hue_div, const int look_sat_div, const int look_val_div,
++                        global const float *look, const int look_encoding, const int use_look,
++                        constant const float *const post, const int use_post,
++                        const int keep_highlights)
++{
++  const float alpha = xyz.w;
++  if(use_hsm || use_look)
++  {
++    float4 prophoto_rgb = XYZ_to_prophotorgb(xyz) / (float4)scale;
++    if(use_hsm)
++      prophoto_rgb = _apply_hsv_table(prophoto_rgb, hue_div, sat_div, val_div, hsm, encoding,
++                                      keep_highlights);
++    if(use_look)
++      prophoto_rgb = _apply_hsv_table(prophoto_rgb, look_hue_div, look_sat_div, look_val_div,
++                                      look, look_encoding, keep_highlights);
++    xyz = prophotorgb_to_XYZ(prophoto_rgb * (float4)scale);
++  }
++  if(use_post)
++    xyz = matrix_product(xyz, post);
++  xyz.w = alpha;
++  return xyz;
++}
++
+ /* kernel for the plugin colorin: unbound processing */
+ kernel void
+ colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+                  global float *cmat, global float *lmat,
+                  read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
+                  const int blue_mapping, global const float (*const a)[3], global const float *corr,
+-                 const float scale, const int hue_div, const int sat_div, const int val_div, global const float *dev_hsm, const int encoding, const int use_hsm, const int hdr_transfer)
++                 const float scale, const int hue_div, const int sat_div, const int val_div, global const float *dev_hsm, const int encoding, const int use_hsm, const int hdr_transfer,
++                 const int look_hue_div, const int look_sat_div, const int look_val_div,
++                 global const float *dev_look, const int look_encoding, const int use_look,
++                 constant const float *const post, const int use_post,
++                 const int keep_highlights)
+ {
+   const int x = get_global_id(0);
+   const int y = get_global_id(1);
+@@ -1535,32 +1606,11 @@ colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int wid
+     for(int i=0;i<3;i++) XYZ[j] += cmat[3*j+i] * cam[i];
+   }
+   float4 xyz = (float4)(XYZ[0], XYZ[1], XYZ[2], 0.0f);
++  if(use_hsm || use_look || use_post)
++    xyz = _dng_look(xyz, scale, hue_div, sat_div, val_div, dev_hsm, encoding, use_hsm,
++                    look_hue_div, look_sat_div, look_val_div, dev_look, look_encoding, use_look,
++                    post, use_post, keep_highlights);
+   pixel.xyz = XYZ_to_Lab(xyz).xyz;
+-  if(use_hsm)
+-  {
+-    float4 prophoto_rgb = Lab_to_prophotorgb(pixel) / (float4)scale;
+-    float4 hsv = RGB_2_HSV(prophoto_rgb);
+-    // Encode valueV for table lookup if needed
+-    float v_encoded = hsv.z;
+-    if(encoding == 1) // sRGB
+-      v_encoded = _linear_to_srgb(clipf(v_encoded));
+-
+-    // Use encoded value for table lookup (need to temporarily set hsv[2])
+-    float4 hsv_for_lookup = hsv;
+-    hsv_for_lookup.z = v_encoded;
+-    float4 correction = _lookup_hsm(hsv_for_lookup, hue_div, sat_div, val_div, dev_hsm);
+-
+-    hsv.x += fp32_div(correction.x, 360.0f);
+-    hsv.x -= floor(hsv.x); // stay within the 360° hue circle
+-    hsv.y = clipf(hsv.y * correction.y);
+-
+-    float v_corrected = v_encoded * correction.z;
+-    if(encoding == 1)  // sRGB
+-      v_corrected = _srgb_to_linear(v_corrected);
+-    hsv.z = clipf(v_corrected);
+-    prophoto_rgb = HSV_2_RGB(hsv) * (float4)scale;
+-    pixel = prophotorgb_to_Lab(prophoto_rgb);
+-  }
+   pixel.w = alpha;
+   write_imagef(out, (int2)(x, y), pixel);
+ }
+@@ -1589,7 +1639,11 @@ colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int wi
+                   global float *cmat, global float *lmat,
+                   read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
+                   const int blue_mapping, global const float (*const a)[3], global const float *corr,
+-                  const float scale, const int hue_div, const int sat_div, const int val_div, global const float *dev_hsm, const int encoding, const int use_hsm, const int hdr_transfer)
++                  const float scale, const int hue_div, const int sat_div, const int val_div, global const float *dev_hsm, const int encoding, const int use_hsm, const int hdr_transfer,
++                 const int look_hue_div, const int look_sat_div, const int look_val_div,
++                 global const float *dev_look, const int look_encoding, const int use_look,
++                 constant const float *const post, const int use_post,
++                 const int keep_highlights)
+ {
+   const int x = get_global_id(0);
+   const int y = get_global_id(1);
+@@ -1653,33 +1707,11 @@ colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int wi
+   }
+ 
+   float4 xyz = (float4)(XYZ[0], XYZ[1], XYZ[2], 0.0f);
++  if(use_hsm || use_look || use_post)
++    xyz = _dng_look(xyz, scale, hue_div, sat_div, val_div, dev_hsm, encoding, use_hsm,
++                    look_hue_div, look_sat_div, look_val_div, dev_look, look_encoding, use_look,
++                    post, use_post, keep_highlights);
+   pixel.xyz = XYZ_to_Lab(xyz).xyz;
+-  if(use_hsm)
+-  {
+-    float4 prophoto_rgb = Lab_to_prophotorgb(pixel) / (float4)scale;
+-    float4 hsv = RGB_2_HSV(prophoto_rgb);
+-    // Encode valueV for table lookup if needed
+-    float v_encoded = hsv.z;
+-    if(encoding == 1)  // sRGB
+-      v_encoded = _linear_to_srgb(clipf(v_encoded));
+-
+-    // Use encoded value for table lookup (need to temporarily set hsv[2])
+-    float4 hsv_for_lookup = hsv;
+-    hsv_for_lookup.z = v_encoded;
+-    float4 correction = _lookup_hsm(hsv_for_lookup, hue_div, sat_div, val_div, dev_hsm);
+-
+-    hsv.x += fp32_div(correction.x, 360.0f);
+-    hsv.x -= floor(hsv.x); // stay within the 360° hue circle
+-    hsv.y = clipf(hsv.y * correction.y);
+-
+-    float v_corrected = v_encoded * correction.z;
+-    if(encoding == 1)  // sRGB
+-      v_corrected = _srgb_to_linear(v_corrected);
+-    hsv.z = clipf(v_corrected);
+-    prophoto_rgb = HSV_2_RGB(hsv) * (float4)scale;
+-
+-    pixel = prophotorgb_to_Lab(prophoto_rgb);
+-  }
+   pixel.w = alpha;
+   write_imagef(out, (int2)(x, y), pixel);
+ }
+@@ -1692,7 +1724,11 @@ colorin_rgb (read_only image2d_t in, write_only image2d_t out, const int width,
+                  const int blue_mapping, global const float (*const a)[3], global const float *corr,
+                  const float scale, const int hue_div, const int sat_div, const int val_div, global const float *dev_hsm, const int encoding, const int use_hsm, const int hdr_transfer,
+                  const int clipping, constant dt_colorspaces_iccprofile_info_cl_t *work,
+-                 read_only image2d_t work_lut, const int lab_input)
++                 read_only image2d_t work_lut, const int lab_input,
++                 const int look_hue_div, const int look_sat_div, const int look_val_div,
++                 global const float *dev_look, const int look_encoding, const int use_look,
++                 constant const float *const post, const int use_post,
++                 const int keep_highlights)
+ {
+   const int x = get_global_id(0);
+   const int y = get_global_id(1);
+@@ -1761,30 +1797,13 @@ colorin_rgb (read_only image2d_t in, write_only image2d_t out, const int width,
+       for(int i = 0; i < 3; i++) linear[j] += lmat[3*j+i] * clipped[i];
+   }
+   pixel = linear;
+-  if(use_hsm)
++  if(use_hsm || use_look || use_post)
+   {
+-    float4 prophoto_rgb = XYZ_to_prophotorgb(matrix_product(pixel, work->matrix_in)) / (float4)scale;
+-    float4 hsv = RGB_2_HSV(prophoto_rgb);
+-    // encode value for table lookup if needed
+-    float v_encoded = hsv.z;
+-    if(encoding == 1) // sRGB
+-      v_encoded = _linear_to_srgb(clipf(v_encoded));
+-
+-    // use the encoded value for table lookup
+-    float4 hsv_for_lookup = hsv;
+-    hsv_for_lookup.z = v_encoded;
+-    float4 correction = _lookup_hsm(hsv_for_lookup, hue_div, sat_div, val_div, dev_hsm);
+-
+-    hsv.x += fp32_div(correction.x, 360.0f);
+-    hsv.x -= floor(hsv.x); // stay within the 360° hue circle
+-    hsv.y = clipf(hsv.y * correction.y);
+-
+-    float v_corrected = v_encoded * correction.z;
+-    if(encoding == 1)  // sRGB
+-      v_corrected = _srgb_to_linear(v_corrected);
+-    hsv.z = clipf(v_corrected);
+-    prophoto_rgb = HSV_2_RGB(hsv) * (float4)scale;
+-    pixel = matrix_product(prophotorgb_to_XYZ(prophoto_rgb), work->matrix_out);
++    const float4 xyz = _dng_look(matrix_product(pixel, work->matrix_in), scale,
++                                 hue_div, sat_div, val_div, dev_hsm, encoding, use_hsm,
++                                 look_hue_div, look_sat_div, look_val_div, dev_look, look_encoding,
++                                 use_look, post, use_post, keep_highlights);
++    pixel = matrix_product(xyz, work->matrix_out);
+   }
+   if(work->nonlinearlut || work->hdr_transfer)
+     pixel = apply_trc_out(pixel, work, work_lut);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1f631fe..3309e86 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -33,6 +33,7 @@ FILE(GLOB SOURCE_FILES
+   "common/color_vocabulary.c"
+   "common/colorlabels.c"
+   "common/colorspaces.c"
++  "common/dcp.c"
+   "common/curl_tools.c"
+   "common/curve_tools.c"
+   "common/custom_primaries.c"
+diff --git a/src/common/colorspaces.c b/src/common/colorspaces.c
+index de98999..731e5ef 100644
+--- a/src/common/colorspaces.c
++++ b/src/common/colorspaces.c
+@@ -18,6 +18,7 @@
+ 
+ #include "common/colorspaces_inline_conversions.h"
+ #include "common/colorspaces.h"
++#include "common/dcp.h"
+ #include "common/hdr-transfer.h"
+ #include "common/iop_profile.h"
+ #include "common/colormatrices.c"
+@@ -1595,6 +1596,78 @@ static gint _sort_profiles(gconstpointer a, gconstpointer b)
+   return result;
+ }
+ 
++/** Scan {userconfig,datadir}/color/dcp for Adobe DNG camera profiles and
++ *  offer them in the input profile list. They carry no ICC profile: the
++ *  input color profile module handles DT_COLORSPACE_DCP natively (see
++ *  common/dcp.c), a placeholder profile is attached only so that generic
++ *  list handling has something valid to hold on to. */
++static GList *load_dcp_from_dir(void)
++{
++  GList *temp_profiles = NULL;
++  char confdir[PATH_MAX] = { 0 };
++  char datadir[PATH_MAX] = { 0 };
++  dt_loc_get_user_config_dir(confdir, sizeof(confdir));
++  dt_loc_get_datadir(datadir, sizeof(datadir));
++
++  for(int which = 0; which < 2; which++)
++  {
++    char *dirname = g_build_filename(which ? datadir : confdir, "color", "dcp", NULL);
++    GDir *dir = g_dir_open(dirname, 0, NULL);
++    if(dir)
++    {
++      const gchar *d_name;
++      while((d_name = g_dir_read_name(dir)))
++      {
++        if(g_ascii_strcasecmp(d_name + MAX(0, (int)strlen(d_name) - 4), ".dcp"))
++          continue;
++        char *filename = g_build_filename(dirname, d_name, NULL);
++        dt_dcp_t *dcp = dt_dcp_load_ex(filename, TRUE);
++        if(dcp)
++        {
++          dt_colorspaces_color_profile_t *prof =
++            calloc(1, sizeof(dt_colorspaces_color_profile_t));
++          if(prof)
++          {
++            // prefix the camera model so profiles for several cameras can
++            // be told apart in the input profile list (unless the profile
++            // name already carries it, e.g. ART's bundled "CANON EOS RP")
++            gchar *lname = dcp->name[0] ? g_ascii_strdown(dcp->name, -1) : NULL;
++            gchar *lcam = dcp->camera_model[0]
++              ? g_ascii_strdown(dcp->camera_model, -1) : NULL;
++            const gboolean has_cam = lname && lcam && strstr(lname, lcam);
++            g_free(lname);
++            g_free(lcam);
++            if(dcp->name[0] && dcp->camera_model[0] && !has_cam)
++              g_snprintf(prof->name, sizeof(prof->name), "%s: %s",
++                         dcp->camera_model, dcp->name);
++            else if(dcp->name[0])
++              g_snprintf(prof->name, sizeof(prof->name), "%s", dcp->name);
++            else
++              g_snprintf(prof->name, sizeof(prof->name), "%s", d_name);
++            g_strlcpy(prof->filename, filename, sizeof(prof->filename));
++            prof->type = DT_COLORSPACE_DCP;
++            prof->profile = cmsCreate_sRGBProfile();  // placeholder, unused
++            prof->in_pos = -1;
++            prof->out_pos = -1;
++            prof->display = FALSE;
++            prof->display2 = FALSE;
++            prof->category_pos = -1;
++            prof->work_pos = -1;
++            temp_profiles = g_list_prepend(temp_profiles, prof);
++          }
++          dt_dcp_free(dcp);
++        }
++        g_free(filename);
++      }
++      g_dir_close(dir);
++    }
++    g_free(dirname);
++    if(temp_profiles) break;   // user config wins over the shipped folder
++  }
++  return g_list_sort(temp_profiles, _sort_profiles);
++}
++
++
+ static GList *load_profile_from_dir(const char *subdir)
+ {
+   GList *temp_profiles = NULL;
+@@ -1947,6 +2020,15 @@ dt_colorspaces_t *dt_colorspaces_init()
+   }
+   res->profiles = g_list_concat(res->profiles, temp_profiles);
+ 
++  // Adobe DNG camera profiles from {conf,data}dir/color/dcp/*.dcp
++  temp_profiles = load_dcp_from_dir();
++  for(GList *iter = temp_profiles; iter; iter = g_list_next(iter))
++  {
++    dt_colorspaces_color_profile_t *prof = iter->data;
++    prof->in_pos = ++in_pos;
++  }
++  res->profiles = g_list_concat(res->profiles, temp_profiles);
++
+   // read {conf,data}dir/color/out/*.icc
+   temp_profiles = load_profile_from_dir("out");
+   for(GList *iter = temp_profiles; iter; iter = g_list_next(iter))
+@@ -2122,6 +2204,8 @@ const char *dt_colorspaces_get_name(dt_colorspaces_color_profile_type_t type,
+        return _("DNG forward matrix");
+      case DT_COLORSPACE_DNG_LOOK:
+        return _("DNG embedded look");
++     case DT_COLORSPACE_DCP:
++       return _("DNG camera profile (DCP)");
+      case DT_COLORSPACE_LAST:
+        break;
+   }
+@@ -2958,6 +3042,7 @@ gboolean dt_colorspaces_profile_is_wide_gamut(const dt_colorspaces_color_profile
+     case DT_COLORSPACE_EMBEDDED_ICC:
+     case DT_COLORSPACE_EMBEDDED_MATRIX:
+     case DT_COLORSPACE_DNG_LOOK:
++    case DT_COLORSPACE_DCP:
+     case DT_COLORSPACE_STANDARD_MATRIX:
+     case DT_COLORSPACE_ENHANCED_MATRIX:
+     case DT_COLORSPACE_VENDOR_MATRIX:
+diff --git a/src/common/colorspaces.h b/src/common/colorspaces.h
+index fe8c98f..f3a3b0b 100644
+--- a/src/common/colorspaces.h
++++ b/src/common/colorspaces.h
+@@ -114,7 +114,8 @@ typedef enum dt_colorspaces_color_profile_type_t
+   DT_COLORSPACE_DISPLAY_P3 = 26,
+   DT_COLORSPACE_FORWARD_MATRIX = 27,
+   DT_COLORSPACE_DNG_LOOK = 28,
+-  DT_COLORSPACE_LAST = 29
++  DT_COLORSPACE_DCP = 29, // Adobe DNG camera profile (.dcp), see common/dcp.h
++  DT_COLORSPACE_LAST = 30
+ } dt_colorspaces_color_profile_type_t;
+ 
+ /* Built-in CICP HDR profiles use RGB transfer functions, not ICC shapers. */
+diff --git a/src/common/dcp.c b/src/common/dcp.c
+new file mode 100644
+index 0000000..69fa082
+--- /dev/null
++++ b/src/common/dcp.c
+@@ -0,0 +1,700 @@
++/*
++    This file is part of darktable,
++    Copyright (C) 2026 darktable developers.
++
++    darktable is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    darktable is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "common/dcp.h"
++#include "common/darktable.h"
++#include "common/math.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++// ---------------------------------------------------------------- TIFF/IFD
++
++#define DCP_TAG_UNIQUE_CAMERA_MODEL 0xC614
++#define DCP_TAG_COLOR_MATRIX_1      0xC621
++#define DCP_TAG_COLOR_MATRIX_2      0xC622
++#define DCP_TAG_CALIB_ILLUM_1       0xC65A
++#define DCP_TAG_CALIB_ILLUM_2       0xC65B
++#define DCP_TAG_PROFILE_NAME        0xC6F8
++#define DCP_TAG_HSM_DIMS            0xC6F9
++#define DCP_TAG_HSM_DATA_1          0xC6FA
++#define DCP_TAG_HSM_DATA_2          0xC6FB
++#define DCP_TAG_TONE_CURVE          0xC6FC
++#define DCP_TAG_FORWARD_MATRIX_1    0xC714
++#define DCP_TAG_FORWARD_MATRIX_2    0xC715
++#define DCP_TAG_LOOK_DIMS           0xC725
++#define DCP_TAG_LOOK_DATA           0xC726
++#define DCP_TAG_HSM_ENCODING        0xC7A3
++#define DCP_TAG_LOOK_ENCODING       0xC7A4
++#define DCP_TAG_BASELINE_EXP_OFFSET 0xC7A5
++
++typedef struct dcp_reader_t
++{
++  const uint8_t *d;
++  size_t len;
++  gboolean be;      // big endian
++} dcp_reader_t;
++
++static uint16_t _u16(const dcp_reader_t *r, size_t o)
++{
++  if(o + 2 > r->len) return 0;
++  return r->be ? (uint16_t)((r->d[o] << 8) | r->d[o + 1])
++               : (uint16_t)((r->d[o + 1] << 8) | r->d[o]);
++}
++
++static uint32_t _u32(const dcp_reader_t *r, size_t o)
++{
++  if(o + 4 > r->len) return 0;
++  return r->be ? ((uint32_t)r->d[o] << 24 | (uint32_t)r->d[o + 1] << 16
++                  | (uint32_t)r->d[o + 2] << 8 | r->d[o + 3])
++               : ((uint32_t)r->d[o + 3] << 24 | (uint32_t)r->d[o + 2] << 16
++                  | (uint32_t)r->d[o + 1] << 8 | r->d[o]);
++}
++
++static int32_t _i32(const dcp_reader_t *r, size_t o)
++{
++  return (int32_t)_u32(r, o);
++}
++
++static float _f32(const dcp_reader_t *r, size_t o)
++{
++  uint32_t v = _u32(r, o);
++  float f;
++  memcpy(&f, &v, 4);
++  return f;
++}
++
++static size_t _type_size(uint16_t t)
++{
++  switch(t)
++  {
++    case 1: case 2: case 6: case 7: return 1;
++    case 3: case 8:                 return 2;
++    case 4: case 9: case 11:        return 4;
++    case 5: case 10: case 12:       return 8;
++    default:                        return 0;
++  }
++}
++
++/** Read `count` values of TIFF type `type` starting at the entry's value
++ *  field (offset `voff`), into a double array. Returns the number read. */
++static int _read_doubles(const dcp_reader_t *r, size_t voff, uint16_t type,
++                         uint32_t count, double *out, uint32_t max)
++{
++  const size_t esz = _type_size(type);
++  if(!esz) return 0;
++  const size_t total = esz * (size_t)count;
++  size_t base = voff;
++  if(total > 4) base = _u32(r, voff);
++  if(base + total > r->len) return 0;
++  const uint32_t n = MIN(count, max);
++  for(uint32_t i = 0; i < n; i++)
++  {
++    const size_t o = base + esz * i;
++    switch(type)
++    {
++      case 1: case 7: out[i] = r->d[o]; break;
++      case 3:         out[i] = _u16(r, o); break;
++      case 4:         out[i] = _u32(r, o); break;
++      case 8:         out[i] = (int16_t)_u16(r, o); break;
++      case 9:         out[i] = _i32(r, o); break;
++      case 11:        out[i] = _f32(r, o); break;
++      case 5:  // unsigned rational
++      {
++        const uint32_t num = _u32(r, o), den = _u32(r, o + 4);
++        out[i] = den ? (double)num / (double)den : 0.0;
++        break;
++      }
++      case 10: // signed rational
++      {
++        const int32_t num = _i32(r, o), den = _i32(r, o + 4);
++        out[i] = den ? (double)num / (double)den : 0.0;
++        break;
++      }
++      default: return 0;
++    }
++  }
++  return (int)n;
++}
++
++static void _read_string(const dcp_reader_t *r, size_t voff, uint16_t type,
++                         uint32_t count, char *out, size_t outsz)
++{
++  out[0] = '\0';
++  if(type != 2 && type != 1) return;
++  size_t base = voff;
++  if(count > 4) base = _u32(r, voff);
++  if(base + count > r->len) return;
++  const size_t n = MIN((size_t)count, outsz - 1);
++  memcpy(out, r->d + base, n);
++  out[n] = '\0';
++}
++
++// DNG CalibrationIlluminant code -> correlated color temperature
++static double _illuminant_temperature(int code)
++{
++  switch(code)
++  {
++    case 1:  return 5500.0;   // daylight
++    case 2:  return 3500.0;   // fluorescent
++    case 3:  return 2856.0;   // tungsten
++    case 4:  return 5500.0;   // flash
++    case 10: return 5500.0;   // fine weather
++    case 11: return 6500.0;   // cloudy
++    case 12: return 7500.0;   // shade
++    case 13: return 5700.0;   // daylight fluorescent
++    case 14: return 4600.0;   // day white fluorescent
++    case 15: return 3800.0;   // cool white fluorescent
++    case 17: return 2856.0;   // Standard light A
++    case 18: return 4874.0;   // Standard light B
++    case 19: return 6774.0;   // Standard light C
++    case 20: return 5503.0;   // D55
++    case 21: return 6504.0;   // D65
++    case 22: return 7504.0;   // D75
++    case 23: return 5003.0;   // D50
++    case 24: return 3200.0;   // ISO studio tungsten
++    default: return 0.0;
++  }
++}
++
++// ------------------------------------------------------------- 3x3 doubles
++
++static void _m3_mul(const double a[9], const double b[9], double out[9])
++{
++  double t[9];
++  for(int i = 0; i < 3; i++)
++    for(int j = 0; j < 3; j++)
++    {
++      double s = 0.0;
++      for(int k = 0; k < 3; k++) s += a[i * 3 + k] * b[k * 3 + j];
++      t[i * 3 + j] = s;
++    }
++  memcpy(out, t, sizeof(t));
++}
++
++static void _m3_apply(const double m[9], const double v[3], double out[3])
++{
++  double t[3];
++  for(int i = 0; i < 3; i++)
++    t[i] = m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2];
++  memcpy(out, t, sizeof(t));
++}
++
++static gboolean _m3_invert(const double m[9], double out[9])
++{
++  const double det = m[0] * (m[4] * m[8] - m[5] * m[7])
++                   - m[1] * (m[3] * m[8] - m[5] * m[6])
++                   + m[2] * (m[3] * m[7] - m[4] * m[6]);
++  if(fabs(det) < 1e-12) return FALSE;
++  const double id = 1.0 / det;
++  double t[9];
++  t[0] = (m[4] * m[8] - m[5] * m[7]) * id;
++  t[1] = (m[2] * m[7] - m[1] * m[8]) * id;
++  t[2] = (m[1] * m[5] - m[2] * m[4]) * id;
++  t[3] = (m[5] * m[6] - m[3] * m[8]) * id;
++  t[4] = (m[0] * m[8] - m[2] * m[6]) * id;
++  t[5] = (m[2] * m[3] - m[0] * m[5]) * id;
++  t[6] = (m[3] * m[7] - m[4] * m[6]) * id;
++  t[7] = (m[1] * m[6] - m[0] * m[7]) * id;
++  t[8] = (m[0] * m[4] - m[1] * m[3]) * id;
++  memcpy(out, t, sizeof(t));
++  return TRUE;
++}
++
++static void _m3_mix(const double a[9], double wa, const double b[9], double wb,
++                    double out[9])
++{
++  for(int i = 0; i < 9; i++) out[i] = a[i] * wa + b[i] * wb;
++}
++
++// Bradford chromatic adaptation from src white to dst white (both XYZ, Y=1)
++static const double BRADFORD[9] = {  0.8951,  0.2664, -0.1614,
++                                    -0.7502,  1.7135,  0.0367,
++                                     0.0389, -0.0685,  1.0296 };
++
++static void _bradford(const double src_w[3], const double dst_w[3], double out[9])
++{
++  double s[3], d[3], inv[9], diag[9] = { 0 };
++  _m3_apply(BRADFORD, src_w, s);
++  _m3_apply(BRADFORD, dst_w, d);
++  diag[0] = (fabs(s[0]) > 1e-9) ? d[0] / s[0] : 1.0;
++  diag[4] = (fabs(s[1]) > 1e-9) ? d[1] / s[1] : 1.0;
++  diag[8] = (fabs(s[2]) > 1e-9) ? d[2] / s[2] : 1.0;
++  _m3_invert(BRADFORD, inv);
++  _m3_mul(diag, BRADFORD, out);
++  _m3_mul(inv, out, out);
++}
++
++static void _xy_to_xyz(const double xy[2], double out[3])
++{
++  const double y = (fabs(xy[1]) > 1e-9) ? xy[1] : 1e-9;
++  out[0] = xy[0] / y;
++  out[1] = 1.0;
++  out[2] = (1.0 - xy[0] - xy[1]) / y;
++}
++
++// --------------------------------------------- xy <-> temperature (DNG SDK)
++
++typedef struct { double r, u, v, t; } dcp_ruvt_t;
++
++static const dcp_ruvt_t TEMP_TABLE[] = {
++  {   0, 0.18006, 0.26352, -0.24341 }, {  10, 0.18066, 0.26589, -0.25479 },
++  {  20, 0.18133, 0.26846, -0.26876 }, {  30, 0.18208, 0.27119, -0.28539 },
++  {  40, 0.18293, 0.27407, -0.30470 }, {  50, 0.18388, 0.27709, -0.32675 },
++  {  60, 0.18494, 0.28021, -0.35156 }, {  70, 0.18611, 0.28342, -0.37915 },
++  {  80, 0.18740, 0.28668, -0.40955 }, {  90, 0.18880, 0.28997, -0.44278 },
++  { 100, 0.19032, 0.29326, -0.47888 }, { 125, 0.19462, 0.30141, -0.58204 },
++  { 150, 0.19962, 0.30921, -0.70471 }, { 175, 0.20525, 0.31647, -0.84901 },
++  { 200, 0.21142, 0.32312, -1.0182  }, { 225, 0.21807, 0.32909, -1.2168  },
++  { 250, 0.22511, 0.33439, -1.4512  }, { 275, 0.23247, 0.33904, -1.7298  },
++  { 300, 0.24010, 0.34308, -2.0637  }, { 325, 0.24792, 0.34655, -2.4681  },
++  { 350, 0.25591, 0.34951, -2.9641  }, { 375, 0.26400, 0.35200, -3.5814  },
++  { 400, 0.27218, 0.35407, -4.3633  }, { 425, 0.28039, 0.35577, -5.3762  },
++  { 450, 0.28863, 0.35714, -6.7262  }, { 475, 0.29685, 0.35823, -8.5955  },
++  { 500, 0.30505, 0.35907, -11.324  }, { 525, 0.31320, 0.35968, -15.628  },
++  { 550, 0.32129, 0.36011, -23.325  }, { 575, 0.32931, 0.36038, -40.770  },
++  { 600, 0.33724, 0.36051, -116.45  }
++};
++#define TEMP_TABLE_N ((int)(sizeof(TEMP_TABLE) / sizeof(TEMP_TABLE[0])))
++
++static double _xy_to_temperature(const double xy[2])
++{
++  // DNG SDK: uv from xy (note the exact denominator, a factor here throws
++  // the point off the black-body locus and pins the result to the table end)
++  const double den = 1.5 - xy[0] + 6.0 * xy[1];
++  if(fabs(den) < 1e-9) return 5000.0;
++  const double u = 2.0 * xy[0] / den;
++  const double v = 3.0 * xy[1] / den;
++  double last_dt = 0.0, last_dv = 0.0, last_du = 0.0;
++  for(int i = 1; i < TEMP_TABLE_N; i++)
++  {
++    double du = 1.0, dv = TEMP_TABLE[i].t;
++    const double len = sqrt(1.0 + dv * dv);
++    du /= len; dv /= len;
++    double uu = u - TEMP_TABLE[i].u, vv = v - TEMP_TABLE[i].v;
++    double dt = -uu * dv + vv * du;
++    if(dt <= 0.0 || i == TEMP_TABLE_N - 1)
++    {
++      if(dt > 0.0) dt = 0.0;
++      dt = -dt;
++      const double f = (i == 1) ? 0.0 : dt / (last_dt + dt);
++      return 1.0e6 / (TEMP_TABLE[i - 1].r * f + TEMP_TABLE[i].r * (1.0 - f));
++    }
++    last_dt = dt; last_du = du; last_dv = dv;
++  }
++  (void)last_du; (void)last_dv;
++  return 5000.0;
++}
++
++// ------------------------------------------------------------- load / free
++
++static void _read_table(const dcp_reader_t *r, dt_dcp_table_t *t,
++                        size_t dims_voff, uint16_t dims_type, uint32_t dims_count,
++                        size_t data_voff, uint16_t data_type, uint32_t data_count)
++{
++  double dims[3] = { 0, 0, 0 };
++  if(_read_doubles(r, dims_voff, dims_type, dims_count, dims, 3) < 2) return;
++  t->dims[0] = (int)dims[0];
++  t->dims[1] = (int)dims[1];
++  t->dims[2] = (dims_count >= 3 && dims[2] >= 1) ? (int)dims[2] : 1;
++  const size_t n = (size_t)t->dims[0] * t->dims[1] * t->dims[2] * 3;
++  if(n == 0 || n > 64u * 1024u * 1024u || data_count < n) return;
++  double *tmp = malloc(sizeof(double) * n);
++  if(!tmp) return;
++  if((size_t)_read_doubles(r, data_voff, data_type, data_count, tmp, n) != n)
++  {
++    free(tmp);
++    return;
++  }
++  t->data = malloc(sizeof(float) * n);
++  if(t->data)
++    for(size_t i = 0; i < n; i++) t->data[i] = (float)tmp[i];
++  free(tmp);
++}
++
++dt_dcp_t *dt_dcp_load(const char *filename)
++{
++  return dt_dcp_load_ex(filename, FALSE);
++}
++
++/* header_only: for enumeration. Reads only the head of the file (names,
++   matrices and dims live there in DNG-Converter output) and skips the bulky
++   hue/sat tables. Falls back to a full parse for unusual layouts. */
++dt_dcp_t *dt_dcp_load_ex(const char *filename, const gboolean header_only)
++{
++  FILE *f = g_fopen(filename, "rb");
++  if(!f) return NULL;
++  fseek(f, 0, SEEK_END);
++  const long fsz = ftell(f);
++  fseek(f, 0, SEEK_SET);
++  if(fsz < 16 || fsz > 256 * 1024 * 1024) { fclose(f); return NULL; }
++  const long sz = header_only ? MIN(fsz, 262144) : fsz;
++  uint8_t *buf = malloc(sz);
++  if(!buf) { fclose(f); return NULL; }
++  if(fread(buf, 1, sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
++  fclose(f);
++
++  dcp_reader_t r = { buf, (size_t)sz, FALSE };
++  if(buf[0] == 'M' && buf[1] == 'M') r.be = TRUE;
++  else if(!(buf[0] == 'I' && buf[1] == 'I')) { free(buf); return NULL; }
++  const uint16_t magic = _u16(&r, 2);
++  // DCP files use magic 0x4352 ("CR"); plain TIFF uses 42
++  if(magic != 0x4352 && magic != 42) { free(buf); return NULL; }
++
++  dt_dcp_t *p = calloc(1, sizeof(dt_dcp_t));
++  if(!p) { free(buf); return NULL; }
++  p->illuminant[0] = p->illuminant[1] = -1;
++
++  const uint32_t ifd = _u32(&r, 4);
++  const uint16_t nent = _u16(&r, ifd);
++  for(uint16_t i = 0; i < nent; i++)
++  {
++    const size_t e = ifd + 2 + 12 * (size_t)i;
++    if(e + 12 > r.len) break;
++    const uint16_t tag = _u16(&r, e);
++    const uint16_t type = _u16(&r, e + 2);
++    const uint32_t count = _u32(&r, e + 4);
++    const size_t voff = e + 8;
++    double m[9];
++    switch(tag)
++    {
++      case DCP_TAG_PROFILE_NAME:
++        _read_string(&r, voff, type, count, p->name, sizeof(p->name));
++        break;
++      case DCP_TAG_UNIQUE_CAMERA_MODEL:
++        _read_string(&r, voff, type, count, p->camera_model,
++                     sizeof(p->camera_model));
++        break;
++      case DCP_TAG_CALIB_ILLUM_1:
++        if(_read_doubles(&r, voff, type, count, m, 1) == 1)
++          p->illuminant[0] = (int)m[0];
++        break;
++      case DCP_TAG_CALIB_ILLUM_2:
++        if(_read_doubles(&r, voff, type, count, m, 1) == 1)
++          p->illuminant[1] = (int)m[0];
++        break;
++      case DCP_TAG_COLOR_MATRIX_1:
++        if(_read_doubles(&r, voff, type, count, m, 9) == 9)
++        { memcpy(p->color_matrix[0], m, sizeof(m)); p->has_color_matrix[0] = TRUE; }
++        break;
++      case DCP_TAG_COLOR_MATRIX_2:
++        if(_read_doubles(&r, voff, type, count, m, 9) == 9)
++        { memcpy(p->color_matrix[1], m, sizeof(m)); p->has_color_matrix[1] = TRUE; }
++        break;
++      case DCP_TAG_FORWARD_MATRIX_1:
++        if(_read_doubles(&r, voff, type, count, m, 9) == 9)
++        { memcpy(p->forward_matrix[0], m, sizeof(m)); p->has_forward_matrix[0] = TRUE; }
++        break;
++      case DCP_TAG_FORWARD_MATRIX_2:
++        if(_read_doubles(&r, voff, type, count, m, 9) == 9)
++        { memcpy(p->forward_matrix[1], m, sizeof(m)); p->has_forward_matrix[1] = TRUE; }
++        break;
++      case DCP_TAG_HSM_ENCODING:
++        if(_read_doubles(&r, voff, type, count, m, 1) == 1)
++          p->hsm[0].encoding = p->hsm[1].encoding = (m[0] == 1.0) ? 1 : 0;
++        break;
++      case DCP_TAG_LOOK_ENCODING:
++        if(_read_doubles(&r, voff, type, count, m, 1) == 1)
++          p->look.encoding = (m[0] == 1.0) ? 1 : 0;
++        break;
++      case DCP_TAG_BASELINE_EXP_OFFSET:
++        if(_read_doubles(&r, voff, type, count, m, 1) == 1)
++          p->baseline_exposure_offset = (float)m[0];
++        break;
++      default:
++        break;
++    }
++  }
++
++  // second pass for the tables (dims and data are separate tags)
++  size_t hsm_dims_off = 0, hsm1_off = 0, hsm2_off = 0, look_dims_off = 0,
++         look_off = 0;
++  uint16_t hsm_dims_t = 0, hsm1_t = 0, hsm2_t = 0, look_dims_t = 0, look_t = 0;
++  uint32_t hsm_dims_c = 0, hsm1_c = 0, hsm2_c = 0, look_dims_c = 0, look_c = 0;
++  for(uint16_t i = 0; i < nent; i++)
++  {
++    const size_t e = ifd + 2 + 12 * (size_t)i;
++    if(e + 12 > r.len) break;
++    const uint16_t tag = _u16(&r, e), type = _u16(&r, e + 2);
++    const uint32_t count = _u32(&r, e + 4);
++    const size_t voff = e + 8;
++    switch(tag)
++    {
++      case DCP_TAG_HSM_DIMS:  hsm_dims_off = voff; hsm_dims_t = type; hsm_dims_c = count; break;
++      case DCP_TAG_HSM_DATA_1: hsm1_off = voff; hsm1_t = type; hsm1_c = count; break;
++      case DCP_TAG_HSM_DATA_2: hsm2_off = voff; hsm2_t = type; hsm2_c = count; break;
++      case DCP_TAG_LOOK_DIMS: look_dims_off = voff; look_dims_t = type; look_dims_c = count; break;
++      case DCP_TAG_LOOK_DATA: look_off = voff; look_t = type; look_c = count; break;
++      default: break;
++    }
++  }
++  if(!header_only)
++  {
++    if(hsm_dims_off && hsm1_off)
++      _read_table(&r, &p->hsm[0], hsm_dims_off, hsm_dims_t, hsm_dims_c,
++                  hsm1_off, hsm1_t, hsm1_c);
++    if(hsm_dims_off && hsm2_off)
++      _read_table(&r, &p->hsm[1], hsm_dims_off, hsm_dims_t, hsm_dims_c,
++                  hsm2_off, hsm2_t, hsm2_c);
++    if(look_dims_off && look_off)
++      _read_table(&r, &p->look, look_dims_off, look_dims_t, look_dims_c,
++                  look_off, look_t, look_c);
++  }
++
++  free(buf);
++
++  p->temperature[0] = _illuminant_temperature(p->illuminant[0]);
++  p->temperature[1] = _illuminant_temperature(p->illuminant[1]);
++  p->valid = p->has_forward_matrix[0] || p->has_forward_matrix[1]
++             || p->has_color_matrix[0] || p->has_color_matrix[1];
++  if(!p->valid)
++  {
++    dt_dcp_free(p);
++    // truncated header read missed the tags -- parse the whole file
++    if(header_only && sz < fsz) return dt_dcp_load_ex(filename, FALSE);
++    return NULL;
++  }
++
++  dt_print(DT_DEBUG_IMAGEIO,
++           "[dcp] loaded '%s' (%s): FM %d/%d, CM %d/%d, HSM %dx%dx%d, "
++           "look %dx%dx%d%s, illum %d/%d",
++           p->name, p->camera_model,
++           p->has_forward_matrix[0], p->has_forward_matrix[1],
++           p->has_color_matrix[0], p->has_color_matrix[1],
++           p->hsm[0].dims[0], p->hsm[0].dims[1], p->hsm[0].dims[2],
++           p->look.dims[0], p->look.dims[1], p->look.dims[2],
++           p->look.encoding ? " (sRGB)" : "",
++           p->illuminant[0], p->illuminant[1]);
++  return p;
++}
++
++void dt_dcp_free(dt_dcp_t *dcp)
++{
++  if(!dcp) return;
++  free(dcp->hsm[0].data);
++  free(dcp->hsm[1].data);
++  free(dcp->look.data);
++  free(dcp);
++}
++// ---------------------------------------------------------------- prepare
++
++/** Interpolation weight of illuminant 1 at the given temperature (DNG:
++ *  linear in reciprocal temperature, clamped to the calibration range). */
++static double _mix_weight(const dt_dcp_t *dcp, double temp)
++{
++  const double t1 = dcp->temperature[0], t2 = dcp->temperature[1];
++  if(t1 <= 0.0 || t2 <= 0.0 || t1 == t2) return 1.0;
++  const gboolean lt = t1 < t2;
++  if(lt ? (temp <= t1) : (temp >= t1)) return 1.0;
++  if(lt ? (temp >= t2) : (temp <= t2)) return 0.0;
++  return (1.0 / temp - 1.0 / t2) / (1.0 / t1 - 1.0 / t2);
++}
++
++/** XYZ->camera at a given white point, interpolating the two ColorMatrices. */
++static gboolean _xyz_to_camera(const dt_dcp_t *dcp, const double xy[2],
++                               double out[9])
++{
++  if(dcp->has_color_matrix[0] && dcp->has_color_matrix[1])
++  {
++    const double w = _mix_weight(dcp, _xy_to_temperature(xy));
++    _m3_mix(dcp->color_matrix[0], w, dcp->color_matrix[1], 1.0 - w, out);
++    return TRUE;
++  }
++  if(dcp->has_color_matrix[0]) { memcpy(out, dcp->color_matrix[0], 9 * sizeof(double)); return TRUE; }
++  if(dcp->has_color_matrix[1]) { memcpy(out, dcp->color_matrix[1], 9 * sizeof(double)); return TRUE; }
++  return FALSE;
++}
++
++/** Estimate the scene illuminant chromaticity from the camera neutral
++ *  (DNG's self-consistent loop, as ART/dcamprof do). */
++static gboolean _neutral_to_xy(const dt_dcp_t *dcp, const double neutral[3],
++                               double xy[2])
++{
++  double cur[2] = { 0.3457, 0.3585 };  // D50 start
++  for(int pass = 0; pass < 30; pass++)
++  {
++    double cm[9], inv[9], xyz[3];
++    if(!_xyz_to_camera(dcp, cur, cm)) return FALSE;
++    if(!_m3_invert(cm, inv)) return FALSE;
++    _m3_apply(inv, neutral, xyz);
++    const double sum = xyz[0] + xyz[1] + xyz[2];
++    if(sum < 1e-9) return FALSE;
++    const double nx = xyz[0] / sum, ny = xyz[1] / sum;
++    const gboolean done = (fabs(nx - cur[0]) + fabs(ny - cur[1])) < 1e-8;
++    cur[0] = nx; cur[1] = ny;
++    if(done) break;
++  }
++  xy[0] = cur[0]; xy[1] = cur[1];
++  return TRUE;
++}
++
++/** Derive a ForwardMatrix from a ColorMatrix when the profile has none:
++ *  invert XYZ->cam at the calibration illuminant, scale so the camera
++ *  neutral maps to that white, then adapt it to D50. */
++static gboolean _forward_from_color(const dt_dcp_t *dcp, int idx, double out[9])
++{
++  if(!dcp->has_color_matrix[idx]) return FALSE;
++  const double t = dcp->temperature[idx] > 0 ? dcp->temperature[idx] : 5000.0;
++  // approximate the calibration white as a daylight/blackbody xy for its CCT
++  double xy[2];
++  {
++    // invert the temperature table by bisection on _xy_to_temperature along
++    // the daylight locus approximation (sufficient: this is a fallback path)
++    const double x = (t <= 7000.0)
++      ? (-4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063)
++      : (-2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040);
++    xy[0] = x;
++    xy[1] = -3.0 * x * x + 2.87 * x - 0.275;
++  }
++  double cm[9], inv[9], w[3], neutral[3], diag[9] = { 0 }, adapt[9];
++  memcpy(cm, dcp->color_matrix[idx], sizeof(cm));
++  if(!_m3_invert(cm, inv)) return FALSE;
++  _xy_to_xyz(xy, w);
++  _m3_apply(cm, w, neutral);
++  diag[0] = neutral[0]; diag[4] = neutral[1]; diag[8] = neutral[2];
++  _m3_mul(inv, diag, out);
++  const double d50[3] = { 0.9642, 1.0, 0.8249 };
++  _bradford(w, d50, adapt);
++  _m3_mul(adapt, out, out);
++  return TRUE;
++}
++
++static void _interp_table(const dt_dcp_table_t *a, const dt_dcp_table_t *b,
++                          double w, dt_dcp_table_t *out)
++{
++  memset(out, 0, sizeof(*out));
++  const dt_dcp_table_t *src = a->data ? a : b;
++  if(!src || !src->data) return;
++  memcpy(out->dims, src->dims, sizeof(out->dims));
++  out->encoding = src->encoding;
++  const size_t n = (size_t)src->dims[0] * src->dims[1] * src->dims[2] * 3;
++  out->data = malloc(sizeof(float) * n);
++  if(!out->data) return;
++  if(a->data && b->data
++     && a->dims[0] == b->dims[0] && a->dims[1] == b->dims[1]
++     && a->dims[2] == b->dims[2])
++    for(size_t i = 0; i < n; i++)
++      out->data[i] = (float)(a->data[i] * w + b->data[i] * (1.0 - w));
++  else
++    memcpy(out->data, src->data, sizeof(float) * n);
++}
++
++// D50 white of the profile connection space, as used by the DNG SDK
++static const double DCP_PCS_WHITE[3] = { 0.96422, 1.0, 0.82521 };
++
++// Scale the rows of a ForwardMatrix so that camera (1,1,1) maps to D50 white,
++// as the DNG SDK (and darktable for DNG-embedded forward matrices) does.
++static void _normalize_forward_matrix(double m[9])
++{
++  for(int r = 0; r < 3; r++)
++  {
++    const double sum = m[3 * r] + m[3 * r + 1] + m[3 * r + 2];
++    if(fabs(sum) > 1e-9)
++      for(int c = 0; c < 3; c++) m[3 * r + c] *= DCP_PCS_WHITE[r] / sum;
++  }
++}
++
++static gboolean _copy_table(const dt_dcp_table_t *src, dt_dcp_table_t *out)
++{
++  memset(out, 0, sizeof(*out));
++  if(!src->data) return TRUE;
++  const size_t n = (size_t)src->dims[0] * src->dims[1] * src->dims[2] * 3;
++  out->data = malloc(sizeof(float) * n);
++  if(!out->data) return FALSE;
++  memcpy(out->data, src->data, sizeof(float) * n);
++  memcpy(out->dims, src->dims, sizeof(out->dims));
++  out->encoding = src->encoding;
++  return TRUE;
++}
++
++gboolean dt_dcp_prepare(const dt_dcp_t *dcp,
++                        const double neutral[3],
++                        dt_dcp_prepared_t *out)
++{
++  if(!dcp || !dcp->valid || !out) return FALSE;
++  memset(out, 0, sizeof(*out));
++
++  double n[3] = { neutral[0], neutral[1], neutral[2] };
++  if(!(n[0] > 0.0 && n[1] > 0.0 && n[2] > 0.0)) n[0] = n[1] = n[2] = 1.0;
++  // DNG normalises the neutral so that the largest component is 1
++  const double nmax = MAX(n[0], MAX(n[1], n[2]));
++  for(int i = 0; i < 3; i++) n[i] /= nmax;
++
++  double xy[2] = { 0.3457, 0.3585 };
++  if(!_neutral_to_xy(dcp, n, xy)) { xy[0] = 0.3457; xy[1] = 0.3585; }
++  out->scene_xy[0] = xy[0];
++  out->scene_xy[1] = xy[1];
++  out->temperature = _xy_to_temperature(xy);
++
++  // forward matrix at the estimated illuminant
++  const double w = _mix_weight(dcp, out->temperature);
++  out->weight = w;
++  double fm[9], fm1[9], fm2[9];
++  gboolean has1 = dcp->has_forward_matrix[0], has2 = dcp->has_forward_matrix[1];
++  if(has1) memcpy(fm1, dcp->forward_matrix[0], sizeof(fm1));
++  if(has2) memcpy(fm2, dcp->forward_matrix[1], sizeof(fm2));
++  if(!has1 && dcp->has_color_matrix[0]) has1 = _forward_from_color(dcp, 0, fm1);
++  if(!has2 && dcp->has_color_matrix[1]) has2 = _forward_from_color(dcp, 1, fm2);
++  if(has1 && has2)      _m3_mix(fm1, w, fm2, 1.0 - w, fm);
++  else if(has1)         memcpy(fm, fm1, sizeof(fm));
++  else if(has2)         memcpy(fm, fm2, sizeof(fm));
++  else
++  {
++    dt_print(DT_DEBUG_ALWAYS, "[dcp] '%s': no usable forward matrix", dcp->name);
++    return FALSE;
++  }
++  _normalize_forward_matrix(fm);
++  for(int i = 0; i < 9; i++)
++  {
++    if(!isfinite(fm[i])) return FALSE;
++    out->forward_matrix[i] = (float)fm[i];
++  }
++
++  // tables
++  _interp_table(&dcp->hsm[0], &dcp->hsm[1], w, &out->hsm);
++  if(!_copy_table(&dcp->look, &out->look))
++  {
++    dt_dcp_prepared_cleanup(out);
++    return FALSE;
++  }
++
++  dt_print(DT_DEBUG_PARAMS,
++           "[dcp] '%s' prepared: scene xy %.4f/%.4f, %.0fK, weight %.3f,"
++           " HueSatMap %dx%dx%d, LookTable %dx%dx%d",
++           dcp->name, xy[0], xy[1], out->temperature, w,
++           out->hsm.dims[0], out->hsm.dims[1], out->hsm.dims[2],
++           out->look.dims[0], out->look.dims[1], out->look.dims[2]);
++  return TRUE;
++}
++
++void dt_dcp_prepared_cleanup(dt_dcp_prepared_t *p)
++{
++  if(!p) return;
++  free(p->hsm.data);
++  free(p->look.data);
++  p->hsm.data = NULL;
++  p->look.data = NULL;
++}
++
++// clang-format off
++// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
++// vim: shiftwidth=2 expandtab tabstop=2 cindent
++// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
++// clang-format on
+diff --git a/src/common/dcp.h b/src/common/dcp.h
+new file mode 100644
+index 0000000..34f17d6
+--- /dev/null
++++ b/src/common/dcp.h
+@@ -0,0 +1,108 @@
++/*
++    This file is part of darktable,
++    Copyright (C) 2026 darktable developers.
++
++    darktable is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    darktable is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#pragma once
++
++#include "common/darktable.h"
++#include <glib.h>
++
++/** Adobe DNG camera profile (.dcp) files.
++ *
++ * A DCP is a TIFF/IFD container holding the DNG color-profile tags. This
++ * module only parses the file and resolves it for one image; the rendering
++ * itself is done by the input color profile module through the same code
++ * path it uses for DNG-embedded profiles (ForwardMatrix + ProfileHueSatMap),
++ * extended there with the ProfileLookTable.
++ *
++ * Used parts:
++ *   ColorMatrix1/2      XYZ -> camera; estimates the scene illuminant
++ *   ForwardMatrix1/2    white-balanced camera RGB -> XYZ(D50)
++ *   HueSatMap1/2        (hue, sat, value) -> (hue shift, sat scale, val scale)
++ *   LookTable           same shape, the profile's subjective "look"
++ *
++ * The profile tone curve is deliberately NOT used: darktable's own tone
++ * mapper (agx/sigmoid/filmic) owns that decision.
++ */
++
++#define DT_DCP_MAX_NAME 256
++
++typedef struct dt_dcp_table_t
++{
++  int dims[3];        // hue, sat, value divisions
++  int encoding;       // 0 = linear, 1 = sRGB-encoded value axis
++  float *data;        // DNG layout: value-major, then hue, then saturation,
++                      // three floats (hue shift, sat scale, val scale) per cell
++} dt_dcp_table_t;
++
++typedef struct dt_dcp_t
++{
++  char name[DT_DCP_MAX_NAME];
++  char camera_model[DT_DCP_MAX_NAME];
++
++  int illuminant[2];              // DNG CalibrationIlluminant codes
++  double temperature[2];          // their correlated color temperatures
++
++  gboolean has_color_matrix[2];
++  gboolean has_forward_matrix[2];
++  double color_matrix[2][9];      // XYZ -> camera
++  double forward_matrix[2][9];    // WB'd camera -> XYZ(D50)
++
++  dt_dcp_table_t hsm[2];          // HueSatMap, per illuminant
++  dt_dcp_table_t look;            // LookTable (single)
++
++  float baseline_exposure_offset; // EV, informational (not applied)
++  gboolean valid;
++} dt_dcp_t;
++
++/** A profile resolved for one image (the as-shot white). */
++typedef struct dt_dcp_prepared_t
++{
++  // camera RGB balanced to the scene neutral -> XYZ(D50), row-major, rows
++  // normalized so that camera (1,1,1) maps to D50 white
++  float forward_matrix[9];
++  dt_dcp_table_t hsm;             // illuminant-interpolated (owned)
++  dt_dcp_table_t look;            // copy of the profile's table (owned)
++  double scene_xy[2];             // estimated scene illuminant chromaticity
++  double temperature;             // its CCT
++  double weight;                  // weight of calibration illuminant 1
++} dt_dcp_prepared_t;
++
++/** Load and parse a .dcp file. Returns NULL on failure. */
++dt_dcp_t *dt_dcp_load(const char *filename);
++/** header_only skips the hue/sat tables -- fast path for enumeration. */
++dt_dcp_t *dt_dcp_load_ex(const char *filename, const gboolean header_only);
++void dt_dcp_free(dt_dcp_t *dcp);
++
++/** Resolve the profile for one image.
++ *
++ * neutral = the camera's raw response to the scene white, i.e. the inverse
++ * of the as-shot white balance multipliers. Estimates the scene illuminant
++ * the DNG way (self-consistent ColorMatrix loop), blends the dual-illuminant
++ * ForwardMatrices and HueSatMaps for it (linear in inverse temperature) and
++ * copies the LookTable. Free the result with dt_dcp_prepared_cleanup().
++ */
++gboolean dt_dcp_prepare(const dt_dcp_t *dcp,
++                        const double neutral[3],
++                        dt_dcp_prepared_t *out);
++void dt_dcp_prepared_cleanup(dt_dcp_prepared_t *p);
++
++// clang-format off
++// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
++// vim: shiftwidth=2 expandtab tabstop=2 cindent
++// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
++// clang-format on
+diff --git a/src/common/iop_profile.c b/src/common/iop_profile.c
+index d869afe..d517f5b 100644
+--- a/src/common/iop_profile.c
++++ b/src/common/iop_profile.c
+@@ -796,7 +796,8 @@ dt_ioppr_set_pipe_input_profile_info(struct dt_develop_t *dev,
+   if((ptype >= DT_COLORSPACE_EMBEDDED_ICC
+       && ptype <= DT_COLORSPACE_ALTERNATE_MATRIX)
+      || ptype == DT_COLORSPACE_FORWARD_MATRIX
+-     || ptype == DT_COLORSPACE_DNG_LOOK)
++     || ptype == DT_COLORSPACE_DNG_LOOK
++     || ptype == DT_COLORSPACE_DCP)
+   {
+     /* We have a camera input matrix, these are not generated from files but in colorin,
+     * so we need to fetch and replace them from somewhere.
+diff --git a/src/develop/pixelpipe_cache.c b/src/develop/pixelpipe_cache.c
+index 5367278..ded864c 100644
+--- a/src/develop/pixelpipe_cache.c
++++ b/src/develop/pixelpipe_cache.c
+@@ -141,6 +141,12 @@ static dt_hash_t _dev_pixelpipe_cache_basichash(dt_dev_pixelpipe_t *pipe,
+     if(!skipped && included)
+     {
+       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
++      // a DCP in colorin adapts differently depending on whether color
++      // calibration (downstream!) is enabled -- the cast is handed over --
++      // so from colorin's position on that state must invalidate
++      // cachelines; lines upstream of colorin stay valid
++      if(pipe->dcp_cc_coupling && dt_iop_module_is(piece->module, "colorin"))
++        hash = dt_hash(hash, &pipe->cc_adaptation, sizeof(pipe->cc_adaptation));
+       if(piece->module->request_color_pick != DT_REQUEST_COLORPICK_OFF && roi)
+       {
+         if(darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
+diff --git a/src/develop/pixelpipe_hb.c b/src/develop/pixelpipe_hb.c
+index df32b5c..e0e8a19 100644
+--- a/src/develop/pixelpipe_hb.c
++++ b/src/develop/pixelpipe_hb.c
+@@ -294,6 +294,8 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
+ 
+   memset(&pipe->scharr, 0, sizeof(dt_dev_detail_mask_t));
+   pipe->want_detail_mask = FALSE;
++  pipe->dcp_cc_coupling = FALSE;
++  memset(&pipe->cc_adaptation, 0, sizeof(pipe->cc_adaptation));
+ 
+   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+   pipe->opencl_error = FALSE;
+diff --git a/src/develop/pixelpipe_hb.h b/src/develop/pixelpipe_hb.h
+index 925780b..70663f9 100644
+--- a/src/develop/pixelpipe_hb.h
++++ b/src/develop/pixelpipe_hb.h
+@@ -302,6 +302,24 @@ typedef struct dt_dev_pixelpipe_t
+   // avoid cached data for processed module
+   gboolean nocache;
+ 
++  // set by colorin when a DCP profile is active: its output then depends on
++  // whether color calibration adapts (the cast is handed over), so that
++  // downstream state must feed the cache hash from colorin's position on
++  gboolean dcp_cc_coupling;
++  // published by channelmixerrgb's commit_params: whether that module will
++  // perform chromatic adaptation in this pipe and with which transform;
++  // read by colorin's DCP path to hand over the cast in matching form
++  struct
++  {
++    gboolean adapting;
++    int32_t kind;            // dt_adaptation_t as processed (after the
++                             // daylight check of camera-based illuminants)
++    int32_t illuminant_type; // dt_illuminant_t
++    float illuminant[4];     // commit-time illuminant in kind's LMS, what
++                             // color calibration uses when its camera
++                             // lookup fails at processing time
++  } cc_adaptation;
++
+   dt_imgid_t output_imgid;
+   /* Testing for shutting down and a running pixelpipe
+      can be used in various ways defined in dt_dev_pixelpipe_stopper_t, in all cases the
+diff --git a/src/develop/wb_illuminant.h b/src/develop/wb_illuminant.h
+new file mode 100644
+index 0000000..14f1f9d
+--- /dev/null
++++ b/src/develop/wb_illuminant.h
+@@ -0,0 +1,121 @@
++/*
++    This file is part of darktable,
++    Copyright (C) 2026 darktable developers.
++
++    darktable is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    darktable is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#pragma once
++
++/* How color calibration derives its illuminant from the white balance of a
++   pipe. Shared by channelmixerrgb (which adapts with it) and colorin (whose
++   DCP path hands over the illuminant cast in exactly the form color
++   calibration will remove), so the two can never drift apart. */
++
++#include "common/colorspaces.h"
++#include "common/illuminants.h"
++#include "common/image.h"
++#include "develop/develop.h"
++
++static inline gboolean dt_wb_is_D65_chroma(const dt_dev_wb_t *wb)
++{
++  return wb->late_correction || dt_dev_equal_chroma(wb->coeffs, wb->D65coeffs);
++}
++
++static inline gboolean dt_wb_d65_correction_ratios(const dt_image_t *img,
++                                                   const dt_dev_wb_t *wb,
++                                                   dt_aligned_pixel_t out_correction_ratios)
++{
++  // Init output with a no-op
++  for_four_channels(k)
++    out_correction_ratios[k] = 1.0f;
++
++  if(!dt_image_is_matrix_correction_supported(img))
++    return TRUE;
++
++  // If we use D65 there are unchanged corrections
++  if(dt_wb_is_D65_chroma(wb))
++    return FALSE;
++
++  const gboolean valid_chroma =
++    wb->D65coeffs[0] > 0.0 && wb->D65coeffs[1] > 0.0 && wb->D65coeffs[2] > 0.0;
++
++  const gboolean changed_chroma =
++    wb->coeffs[0] > 1.0f || wb->coeffs[1] > 1.0f || wb->coeffs[2] > 1.0f;
++
++  // Otherwise - for example because the user made a correct preset, find the
++  // WB adaptation ratio
++  if(valid_chroma && changed_chroma)
++  {
++    dt_dev_wb_get_rgb_correction(wb, TRUE, out_correction_ratios);
++  }
++  return FALSE;
++}
++
++// without late correction, temperature's multipliers stay in the data and take
++// the place of the camera reference, as coefficients measured on a D65 screen do
++// (the 'caveats' workaround in find_illuminant_xy_from_as_shot_coeffs()). They say
++// nothing about the scene, but the as-shot coefficients do, once rescaled for them.
++// dt_wb_d65_correction_ratios() doesn't suit: its changed_chroma gate would make the
++// illuminant depend on the scale of the multipliers
++static inline gboolean dt_wb_illuminant_xy_from_unprepared_wb(const dt_image_t *img,
++                                                              const dt_dev_wb_t *wb,
++                                                              float *x, float *y)
++{
++  if(_wb_coeffs_invalid(wb->coeffs, 3))
++    return FALSE;
++
++  dt_aligned_pixel_t correction_ratios = { 1.f, 1.f, 1.f, 1.f };
++  for(int k = 0; k < 3; k++)
++    correction_ratios[k] = wb->D65coeffs[k] / wb->coeffs[k];
++
++  return find_illuminant_xy_from_as_shot_coeffs(img, correction_ratios, x, y);
++}
++
++// the illuminant of DT_ILLUMINANT_FROM_WB. returns FALSE if the lookup failed;
++// x and y are then D50, so callers never keep an illuminant from an earlier
++// white balance setting
++static inline gboolean dt_wb_illuminant_xy_from_wb_or_D50(const dt_image_t *img,
++                                                          const dt_dev_wb_t *wb,
++                                                          float *x, float *y)
++{
++  // tests the mode: dt_wb_is_D65_chroma() would also accept unprepared multipliers
++  // that happen to equal the reference, a jump in color from their neighbors
++  const gboolean found = wb->late_correction || wb->camera_reference
++    ? find_illuminant_xy_from_wb_coeffs(img, wb->coeffs, x, y)
++    : dt_wb_illuminant_xy_from_unprepared_wb(img, wb, x, y);
++
++  if(found)
++    return TRUE;
++
++  *x = D50xyY.x;
++  *y = D50xyY.y;
++  return FALSE;
++}
++
++// the illuminant of DT_ILLUMINANT_CAMERA as looked up at processing time
++static inline gboolean dt_wb_camera_illuminant_xy(const dt_image_t *img,
++                                                  const dt_dev_wb_t *wb,
++                                                  float *x, float *y)
++{
++  dt_aligned_pixel_t correction_ratios;
++  dt_wb_d65_correction_ratios(img, wb, correction_ratios);
++  return find_illuminant_xy_from_as_shot_coeffs(img, correction_ratios, x, y);
++}
++
++// clang-format off
++// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
++// vim: shiftwidth=2 expandtab tabstop=2 cindent
++// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
++// clang-format on
+diff --git a/src/iop/channelmixerrgb.c b/src/iop/channelmixerrgb.c
+index a19eebf..5035143 100644
+--- a/src/iop/channelmixerrgb.c
++++ b/src/iop/channelmixerrgb.c
+@@ -54,6 +54,7 @@
+ #include "develop/imageop_math.h"
+ #include "develop/openmp_maths.h"
+ #include "develop/pixelpipe_hb.h"
++#include "develop/wb_illuminant.h"
+ #include "gui/accelerators.h"
+ #include "gui/color_picker_proxy.h"
+ #include "control/control.h"
+@@ -612,7 +613,7 @@ void init_presets(dt_iop_module_so_t *self)
+ 
+ static gboolean _dev_is_D65_chroma(const dt_dev_wb_t *wb)
+ {
+-  return wb->late_correction || dt_dev_equal_chroma(wb->coeffs, wb->D65coeffs);
++  return dt_wb_is_D65_chroma(wb);
+ }
+ 
+ static gboolean _area_mapping_active(const dt_iop_channelmixer_rgb_gui_data_t *g)
+@@ -632,50 +633,7 @@ static gboolean _get_d65_correction_ratios(const dt_iop_module_t *self,
+                                            const dt_dev_wb_t *wb,
+                                            dt_aligned_pixel_t out_correction_ratios)
+ {
+-  // Init output with a no-op
+-  for_four_channels(k)
+-    out_correction_ratios[k] = 1.0f;
+-
+-  if(!dt_image_is_matrix_correction_supported(&self->dev->image_storage))
+-    return TRUE;
+-
+-  // If we use D65 there are unchanged corrections
+-  if(_dev_is_D65_chroma(wb))
+-    return FALSE;
+-
+-  const gboolean valid_chroma =
+-    wb->D65coeffs[0] > 0.0 && wb->D65coeffs[1] > 0.0 && wb->D65coeffs[2] > 0.0;
+-
+-  const gboolean changed_chroma =
+-    wb->coeffs[0] > 1.0f || wb->coeffs[1] > 1.0f || wb->coeffs[2] > 1.0f;
+-
+-  // Otherwise - for example because the user made a correct preset, find the
+-  // WB adaptation ratio
+-  if(valid_chroma && changed_chroma)
+-  {
+-    dt_dev_wb_get_rgb_correction(wb, TRUE, out_correction_ratios);
+-  }
+-  return FALSE;
+-}
+-
+-// without late correction, temperature's multipliers stay in the data and take
+-// the place of the camera reference, as coefficients measured on a D65 screen do
+-// (the 'caveats' workaround in find_illuminant_xy_from_as_shot_coeffs()). They say
+-// nothing about the scene, but the as-shot coefficients do, once rescaled for them.
+-// _get_d65_correction_ratios() doesn't suit: its changed_chroma gate would make the
+-// illuminant depend on the scale of the multipliers
+-static gboolean _illuminant_xy_from_unprepared_wb(const dt_image_t *img,
+-                                                  const dt_dev_wb_t *wb,
+-                                                  float *x, float *y)
+-{
+-  if(_wb_coeffs_invalid(wb->coeffs, 3))
+-    return FALSE;
+-
+-  dt_aligned_pixel_t correction_ratios = { 1.f, 1.f, 1.f, 1.f };
+-  for(int k = 0; k < 3; k++)
+-    correction_ratios[k] = wb->D65coeffs[k] / wb->coeffs[k];
+-
+-  return find_illuminant_xy_from_as_shot_coeffs(img, correction_ratios, x, y);
++  return dt_wb_d65_correction_ratios(&self->dev->image_storage, wb, out_correction_ratios);
+ }
+ 
+ // returns FALSE if the lookup failed; x and y are then D50, so callers never
+@@ -684,20 +642,7 @@ static gboolean _illuminant_xy_from_wb_or_D50(const dt_iop_module_t *self,
+                                               const dt_dev_wb_t *wb,
+                                               float *x, float *y)
+ {
+-  const dt_image_t *img = &(self->dev->image_storage);
+-
+-  // tests the mode: _dev_is_D65_chroma() would also accept unprepared multipliers
+-  // that happen to equal the reference, a jump in color from their neighbors
+-  const gboolean found = wb->late_correction || wb->camera_reference
+-    ? find_illuminant_xy_from_wb_coeffs(img, wb->coeffs, x, y)
+-    : _illuminant_xy_from_unprepared_wb(img, wb, x, y);
+-
+-  if(found)
+-    return TRUE;
+-
+-  *x = D50xyY.x;
+-  *y = D50xyY.y;
+-  return FALSE;
++  return dt_wb_illuminant_xy_from_wb_or_D50(&(self->dev->image_storage), wb, x, y);
+ }
+ 
+ static void _get_corrected_illuminant_xy(const dt_iop_module_t *self,
+@@ -3488,6 +3433,18 @@ void commit_params(dt_iop_module_t *self,
+   // params
+   d->p = powf(0.818155f / d->illuminant[2], 0.0834f);
+ 
++  // publish whether this pipe's color calibration performs chromatic
++  // adaptation, how, and from which illuminant source: colorin's DCP path
++  // reads this to hand over the illuminant cast in exactly the form we will
++  // remove (see _dcp_cc_handover() in colorin.c)
++  pipe->cc_adaptation.adapting = piece->enabled
++    && !(d->adaptation == DT_ADAPTATION_RGB
++         || d->illuminant_type == DT_ILLUMINANT_PIPE);
++  pipe->cc_adaptation.kind = d->adaptation;
++  pipe->cc_adaptation.illuminant_type = d->illuminant_type;
++  for_four_channels(c)
++    pipe->cc_adaptation.illuminant[c] = d->illuminant[c];
++
+   // Disable OpenCL path if we are in any kind of diagnose mode (only CPU has this)
+   if(self->dev->gui_attached && g)
+   {
+diff --git a/src/iop/colorin.c b/src/iop/colorin.c
+index 3b8a047..eefa76a 100644
+--- a/src/iop/colorin.c
++++ b/src/iop/colorin.c
+@@ -23,6 +23,9 @@
+ #include "common/colormatrices.c"
+ #include "common/colorspaces.h"
+ #include "common/hdr-transfer.h"
++#include "common/chromatic_adaptation.h"
++#include "common/dcp.h"
++#include "common/matrices.h"
+ #include "common/colorspaces_inline_conversions.h"
+ #include "common/image_cache.h"
+ #include "common/opencl.h"
+@@ -50,6 +53,8 @@
+ 
+ #include "develop/imageop_math.h"
+ #include "develop/imageop_gui.h"
++#include "develop/pixelpipe_hb.h"
++#include "develop/wb_illuminant.h"
+ #include "iop/iop_api.h"
+ 
+ #include <assert.h>
+@@ -97,8 +102,10 @@ typedef struct dt_iop_colorin_params_t
+ typedef struct dt_iop_colorin_gui_data_t
+ {
+   GtkWidget *profile_combobox, *clipping_combobox, *work_combobox;
++  GtkWidget *camera_filter_btn;
+   GList *image_profiles;
+   int n_image_profiles;
++  int profile_sel_idx;   // combobox index of the profile in params, -1 if absent
+ } dt_iop_colorin_gui_data_t;
+ 
+ typedef struct dt_iop_colorin_global_data_t
+@@ -139,8 +146,34 @@ typedef struct dt_iop_colorin_data_t
+   int sat_div;
+   int val_div;
+   int hsm_encode;
++  // Adobe DNG camera profile (.dcp): rendered like a DNG-embedded profile
++  // (ForwardMatrix + HueSatMap) plus its ProfileLookTable, applied after the
++  // HueSatMap in the same HSV pass
++  gboolean use_dcp;
++  dt_dcp_t *dcp;          // the loaded profile, kept while its file is in use
++  char dcp_filename[DT_IOP_COLOR_ICC_LEN];
++  float *look;
++  int look_hue_div;
++  int look_sat_div;
++  int look_val_div;
++  int look_encode;
+ } dt_iop_colorin_data_t;
+ 
++// the matrix stage leaves linear data for a following DNG look stage
++static inline gboolean _look_stage(const dt_iop_colorin_data_t *d)
++{
++  return d->hsm || d->look || d->use_dcp;
++}
++
++// the level the look tables see as white. A DCP's tables are sampled with
++// raw white at 1.0, as Adobe and ART do (measured against ART: segment dE
++// 0.83 versus 2.33 with the white balanced maximum DNG-embedded tables use)
++static inline float _look_exposure(dt_dev_pixelpipe_iop_t *piece,
++                                   const dt_iop_colorin_data_t *d)
++{
++  return d->use_dcp ? 1.0f : dt_iop_get_processed_maximum(piece);
++}
++
+ 
+ const char *name()
+ {
+@@ -261,69 +294,364 @@ static inline float _linear_to_srgb(const float x)
+   return x <= 0.0031308f ? 12.92f * x : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
+ }
+ 
++// one DNG hue/saturation/value table pass on (exposure normalised) linear
++// ProPhoto RGB, as the DNG SDK applies a HueSatMap or a LookTable
++static inline void _apply_hsv_table(dt_aligned_pixel_t prophoto_rgb,
++                                    const float *table,
++                                    const int hue_div,
++                                    const int sat_div,
++                                    const int val_div,
++                                    const int encoding,
++                                    const gboolean keep_highlights)
++{
++  dt_aligned_pixel_t hsv;
++  dt_aligned_pixel_t correction;
++  // keep_highlights: pixels above white are looked up at white and keep their
++  // brightness, instead of having the value clipped to 1
++  const float vmax = MAX(prophoto_rgb[0], MAX(prophoto_rgb[1], prophoto_rgb[2]));
++  const gboolean rescale = keep_highlights && vmax > 1.0f;
++  if(rescale) dt_vector_div1(prophoto_rgb, prophoto_rgb, vmax);
++  dt_RGB_2_HSV(prophoto_rgb, hsv);
++
++  float v_encoded = hsv[2];
++  if(encoding == 1)  // sRGB
++    v_encoded = _linear_to_srgb(CLIP(v_encoded));
++
++  dt_aligned_pixel_t hsv_for_lookup = { hsv[0], hsv[1], v_encoded, 0.0f};
++  _lookup_hsm(hsv_for_lookup, correction, hue_div, sat_div, val_div, table);
++
++  hsv[0] += correction[0] / 360.0f;
++  hsv[0] -= floorf(hsv[0]); // stay within the 360° hue circle
++  hsv[1] = CLIP(hsv[1] * correction[1]);
++  float v_corrected = v_encoded * correction[2];
++  if(encoding == 1)  // sRGB
++    v_corrected = _srgb_to_linear(v_corrected);
++  hsv[2] = CLIP(v_corrected);
++  dt_HSV_2_RGB(hsv, prophoto_rgb);
++  if(rescale) dt_vector_mul1(prophoto_rgb, prophoto_rgb, vmax);
++}
++
+ // legacy buffers contain Lab; RGB buffers are still linear here so the
+-// working profile is encoded only after applying the look
++// working profile is encoded only after applying the look.
++// the HueSatMap runs first, then a DCP's LookTable, then -- for a DCP whose
++// illuminant cast is handed over to color calibration -- the XYZ matrix post
+ static void _process_dng_look(float *data,
+                               const size_t width,
+                               const size_t height,
+                               const dt_iop_colorin_data_t *d,
+-                              const float exposure)
++                              const float exposure,
++                              const dt_colormatrix_t post)
+ {
+-  DT_OMP_FOR(collapse(2))
++  const gboolean tables = d->hsm || d->look;
++  dt_colormatrix_t post_trans;
++  if(post) dt_colormatrix_transpose(post_trans, post);
++
++  DT_OMP_FOR(collapse(2) shared(post_trans))
+   for(size_t row = 0; row < height; row++)
+   {
+     for(size_t col = 0; col < width; col++)
+     {
+       const size_t k = (size_t)4 * (width * row + col);
+ 
+-      dt_aligned_pixel_t prophoto_rgb = { 0.0f };
+-      dt_aligned_pixel_t hsv;
+-      dt_aligned_pixel_t correction;
++      dt_aligned_pixel_t xyz;
+       dt_aligned_pixel_t out;
+ 
+       if(d->output_rgb)
+-      {
+-        dt_aligned_pixel_t xyz;
+         dt_apply_transposed_color_matrix(&data[k], d->work_profile->matrix_in_transposed, xyz);
++      else
++        dt_Lab_to_XYZ(&data[k], xyz);
++
++      if(tables)
++      {
++        dt_aligned_pixel_t prophoto_rgb = { 0.0f };
+         dt_XYZ_to_prophotorgb(xyz, prophoto_rgb);
++        dt_vector_div1(prophoto_rgb, prophoto_rgb, exposure);
++        if(d->hsm)
++          _apply_hsv_table(prophoto_rgb, d->hsm,
++                           d->hue_div, d->sat_div, d->val_div, d->hsm_encode, d->use_dcp);
++        if(d->look)
++          _apply_hsv_table(prophoto_rgb, d->look,
++                           d->look_hue_div, d->look_sat_div, d->look_val_div, d->look_encode,
++                           d->use_dcp);
++        dt_vector_mul1(prophoto_rgb, prophoto_rgb, exposure);
++        dt_prophotorgb_to_XYZ(prophoto_rgb, xyz);
+       }
+-      else
+-        dt_Lab_to_prophotorgb(&data[k], prophoto_rgb);
+-      dt_vector_div1(prophoto_rgb, prophoto_rgb, exposure);
+-      dt_RGB_2_HSV(prophoto_rgb, hsv);
+-
+-      float v_encoded = hsv[2];
+-      if(d->hsm_encode == 1)  // sRGB
+-        v_encoded = _linear_to_srgb(CLIP(v_encoded));
+-
+-      dt_aligned_pixel_t hsv_for_lookup = { hsv[0], hsv[1], v_encoded, 0.0f};
+-      _lookup_hsm(hsv_for_lookup, correction, d->hue_div, d->sat_div, d->val_div, d->hsm);
+-
+-      hsv[0] += correction[0] / 360.0f;
+-      hsv[0] -= floorf(hsv[0]); // stay within the 360° hue circle
+-      hsv[1] = CLIP(hsv[1] * correction[1]);
+-      float v_corrected = v_encoded * correction[2];
+-      if(d->hsm_encode == 1)  // sRGB
+-        v_corrected = _srgb_to_linear(v_corrected);
+-      hsv[2] = CLIP(v_corrected);
+-      dt_HSV_2_RGB(hsv, prophoto_rgb);
+-      dt_vector_mul1(prophoto_rgb, prophoto_rgb, exposure);
++
++      if(post)
++      {
++        dt_aligned_pixel_t adapted;
++        dt_apply_transposed_color_matrix(xyz, post_trans, adapted);
++        copy_pixel(xyz, adapted);
++      }
++
+       if(d->output_rgb)
+       {
+-        dt_aligned_pixel_t xyz, linear;
+-        dt_prophotorgb_to_XYZ(prophoto_rgb, xyz);
++        dt_aligned_pixel_t linear;
+         dt_apply_transposed_color_matrix(xyz, d->work_profile->matrix_out_transposed, linear);
+         linear[3] = data[k+3];
+         dt_ioppr_encode_rgb(linear, out, d->work_profile);
+       }
+       else
+-        dt_prophotorgb_to_Lab(prophoto_rgb, out);
++        dt_XYZ_to_Lab(xyz, out);
+       out[3] = data[k+3]; // copy alpha
+       copy_pixel(&data[k], out);
+     }
+   }
+ }
+ 
++/* ---------------------------------------------------------------------
++   Adobe DNG camera profile (.dcp) support.
++
++   A DCP renders through the same stages as a DNG's embedded profile: its
++   ForwardMatrix (blended for the as-shot white, normalised to D50) maps the
++   white balanced camera data to XYZ, and its HueSatMap and LookTable run in
++   the look stage above. Its neutral is the camera's own as-shot neutral, so
++   the white balance module's late correction is skipped: what it applies on
++   top of the as-shot multipliers stays a plain correction of camera RGB.
++
++   When color calibration adapts the illuminant itself (the scene-referred
++   workflow), the DCP hands it the cast in exactly the form it will remove:
++   the look stage ends with the inverse of the adaptation color calibration
++   applies, at the illuminant it will use. The pair cancels, the net render
++   is the profile's, and color calibration stays in charge of creative
++   white balance. With a fixed illuminant there, the handover is built for
++   the camera illuminant, so color calibration shifts relative to as shot.
++*/
++
++// TRUE if a DNG HSV table is safe for _lookup_hsm()
++static gboolean _dcp_table_valid(const dt_dcp_table_t *t)
++{
++  if(!t->data) return FALSE;
++  const int hue = t->dims[0], sat = t->dims[1], val = t->dims[2];
++  if(hue < 1 || sat < 2 || val < 1 || hue > (G_MAXINT / 3 / sat / val))
++    return FALSE;
++  const size_t count = (size_t)3 * hue * sat * val;
++  for(size_t i = 0; i < count; i++)
++    if(!isfinite(t->data[i]) || (i % 3 != 0 && t->data[i] < 0.0f))
++      return FALSE;
++  return TRUE;
++}
++
++static float *_dcp_table_copy(const dt_dcp_table_t *t)
++{
++  const size_t count = (size_t)3 * t->dims[0] * t->dims[1] * t->dims[2];
++  float *copy = g_malloc_n(count, sizeof(float));
++  memcpy(copy, t->data, count * sizeof(float));
++  return copy;
++}
++
++// the camera neutral of the as-shot white, from the image's own multipliers
++static void _dcp_as_shot_neutral(const dt_dev_pixelpipe_t *pipe, double neutral[3])
++{
++  const float *const c = pipe->image.wb_coeffs;
++  if(dt_isnormal(c[0]) && dt_isnormal(c[1]) && dt_isnormal(c[2])
++     && c[0] > 0.f && c[1] > 0.f && c[2] > 0.f)
++  {
++    for(int k = 0; k < 3; k++) neutral[k] = 1.0 / c[k];
++    return;
++  }
++  const double *const r = pipe->wb.D65coeffs;
++  if(r[0] > 0.0 && r[1] > 0.0 && r[2] > 0.0)
++  {
++    for(int k = 0; k < 3; k++) neutral[k] = 1.0 / r[k];
++    return;
++  }
++  neutral[0] = neutral[1] = neutral[2] = 1.0;
++}
++
++static gboolean _commit_dcp(dt_iop_colorin_data_t *d, const dt_dev_pixelpipe_t *pipe)
++{
++  if(d->dcp && strcmp(d->dcp_filename, d->filename))
++  {
++    dt_dcp_free(d->dcp);
++    d->dcp = NULL;
++  }
++  if(!d->dcp)
++  {
++    d->dcp = dt_dcp_load(d->filename);
++    if(!d->dcp)
++    {
++      dt_print(DT_DEBUG_ALWAYS, "[colorin] can't load DNG camera profile `%s'", d->filename);
++      return FALSE;
++    }
++    g_strlcpy(d->dcp_filename, d->filename, sizeof(d->dcp_filename));
++  }
++
++  double neutral[3];
++  _dcp_as_shot_neutral(pipe, neutral);
++  dt_dcp_prepared_t prep;
++  if(!dt_dcp_prepare(d->dcp, neutral, &prep))
++  {
++    dt_print(DT_DEBUG_ALWAYS, "[colorin] can't use DNG camera profile `%s'", d->filename);
++    return FALSE;
++  }
++
++  d->input = dt_colorspaces_create_xyzmatrix_profile((const float(*)[3])prep.forward_matrix);
++  if(!d->input)
++  {
++    dt_dcp_prepared_cleanup(&prep);
++    return FALSE;
++  }
++  d->clear_input = TRUE;
++
++  if(_dcp_table_valid(&prep.hsm))
++  {
++    d->hsm = _dcp_table_copy(&prep.hsm);
++    d->hue_div = prep.hsm.dims[0];
++    d->sat_div = prep.hsm.dims[1];
++    d->val_div = prep.hsm.dims[2];
++    d->hsm_encode = prep.hsm.encoding;
++  }
++  if(_dcp_table_valid(&prep.look))
++  {
++    d->look = _dcp_table_copy(&prep.look);
++    d->look_hue_div = prep.look.dims[0];
++    d->look_sat_div = prep.look.dims[1];
++    d->look_val_div = prep.look.dims[2];
++    d->look_encode = prep.look.encoding;
++  }
++  dt_dcp_prepared_cleanup(&prep);
++  d->use_dcp = TRUE;
++  return TRUE;
++}
++
++// the multipliers colorin applies to its input: upstream's late correction
++// to the camera reference, or for a DCP the move from 'camera reference' to
++// the as-shot white its ForwardMatrix expects
++static void _input_correction(dt_iop_module_t *self,
++                              dt_dev_pixelpipe_iop_t *piece,
++                              const int devid,
++                              const dt_iop_roi_t *const roi_in,
++                              const dt_iop_roi_t *const roi_out,
++                              dt_aligned_pixel_t coeffs)
++{
++  const dt_iop_colorin_data_t *const d = piece->data;
++  dt_dev_pixelpipe_t *pipe = piece->pipe;
++  const dt_dev_wb_t *wb = &pipe->wb;
++
++  if(d->use_dcp)
++  {
++    for_four_channels(k) coeffs[k] = 1.0f;
++    const float *const as_shot = pipe->image.wb_coeffs;
++    const gboolean valid = wb->camera_reference
++      && dt_isnormal(as_shot[0]) && dt_isnormal(as_shot[1]) && dt_isnormal(as_shot[2])
++      && as_shot[1] > 0.f && wb->coeffs[1] > 1e-6f;
++    if(!valid) return;
++    for_three_channels(k)
++    {
++      const float applied = wb->coeffs[k] / wb->coeffs[1];
++      coeffs[k] = applied > 1e-6f ? (as_shot[k] / as_shot[1]) / applied : 1.0f;
++    }
++    for_three_channels(k)
++    {
++      pipe->dsc.temperature.coeffs[k] = as_shot[k] / as_shot[1];
++      // note: tiling takes care about processed_maximum
++      pipe->dsc.processed_maximum[k] *= coeffs[k];
++    }
++    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "dcp as shot",
++      pipe, self, devid, roi_in, roi_out, "%.3f %.3f %.3f",
++      coeffs[0], coeffs[1], coeffs[2]);
++    return;
++  }
++
++  const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc) && d->type != DT_COLORSPACE_LAB;
++  dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
++
++  if(corrected)
++  {
++    for_four_channels(k)
++    {
++      pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
++      // note: tiling takes care about processed_maximum
++      pipe->dsc.processed_maximum[k] *= coeffs[k];
++    }
++    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
++      pipe, self, devid, roi_in, roi_out, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
++      dt_colorspaces_get_name(d->type, NULL),
++      pipe->dsc.temperature.coeffs[0], coeffs[0],
++      pipe->dsc.temperature.coeffs[1], coeffs[1],
++      pipe->dsc.temperature.coeffs[2], coeffs[2]);
++  }
++}
++
++// the inverse of the chromatic adaptation color calibration will apply in
++// this pipe, as an XYZ (D50) matrix; FALSE if it doesn't adapt
++static gboolean _dcp_cc_handover(dt_iop_module_t *self,
++                                 const dt_dev_pixelpipe_t *pipe,
++                                 dt_colormatrix_t post)
++{
++  if(!pipe->cc_adaptation.adapting) return FALSE;
++  const dt_adaptation_t kind = (dt_adaptation_t)pipe->cc_adaptation.kind;
++  if(kind != DT_ADAPTATION_CAT16 && kind != DT_ADAPTATION_FULL_BRADFORD
++     && kind != DT_ADAPTATION_LINEAR_BRADFORD && kind != DT_ADAPTATION_XYZ)
++    return FALSE;
++
++  // the illuminant exactly as channelmixerrgb's _get_pipe_illuminant() finds it
++  const dt_image_t *img = &self->dev->image_storage;
++  const dt_illuminant_t type = (dt_illuminant_t)pipe->cc_adaptation.illuminant_type;
++  float x = 0.f, y = 0.f;
++  gboolean found = FALSE;
++  if(type == DT_ILLUMINANT_FROM_WB)
++  {
++    dt_wb_illuminant_xy_from_wb_or_D50(img, &pipe->wb, &x, &y);
++    found = TRUE;
++  }
++  else
++    found = dt_wb_camera_illuminant_xy(img, &pipe->wb, &x, &y);
++
++  dt_aligned_pixel_t illum_LMS;
++  if(found)
++  {
++    dt_aligned_pixel_t illum_XYZ;
++    illuminant_xy_to_XYZ(x, y, illum_XYZ);
++    convert_any_XYZ_to_LMS(illum_XYZ, illum_LMS, kind);
++  }
++  else if(type == DT_ILLUMINANT_CAMERA)
++    // color calibration falls back to its committed illuminant
++    copy_pixel(illum_LMS, pipe->cc_adaptation.illuminant);
++  else
++    return FALSE;
++  illum_LMS[3] = 0.f;
++  if(!(illum_LMS[0] > 0.f && illum_LMS[1] > 0.f && illum_LMS[2] > 0.f))
++    return FALSE;
++
++  // probe the XYZ basis through the functions color calibration applies per
++  // pixel; full Bradford is nonlinear in blue, its linear form is exact on
++  // neutrals and close elsewhere
++  float adapt[9], inv[9];
++  for(int j = 0; j < 3; j++)
++  {
++    dt_aligned_pixel_t e = { 0.f, 0.f, 0.f, 0.f }, lms, lms_a, xyz;
++    e[j] = 1.f;
++    convert_any_XYZ_to_LMS(e, lms, kind);
++    switch(kind)
++    {
++      case DT_ADAPTATION_CAT16:
++        CAT16_adapt_D50(lms, illum_LMS, 1.0f, TRUE, lms_a); // forced full adaptation, as there
++        break;
++      case DT_ADAPTATION_FULL_BRADFORD:
++      case DT_ADAPTATION_LINEAR_BRADFORD:
++        bradford_adapt_D50(lms, illum_LMS, 1.0f, FALSE, lms_a);
++        break;
++      case DT_ADAPTATION_XYZ:
++      default:
++        XYZ_adapt_D50(lms, illum_LMS, lms_a);
++        break;
++    }
++    convert_any_LMS_to_XYZ(lms_a, xyz, kind);
++    for(int i = 0; i < 3; i++) adapt[3 * i + j] = xyz[i];
++  }
++  if(mat3inv(inv, adapt)) return FALSE;
++  for(int i = 0; i < 9; i++)
++    if(!isfinite(inv[i])) return FALSE;
++  for(int i = 0; i < 3; i++)
++  {
++    for(int j = 0; j < 3; j++) post[i][j] = inv[3 * i + j];
++    post[i][3] = 0.f;
++  }
++  return TRUE;
++}
++
+ static void _commit_hsm(dt_iop_colorin_data_t *d, const dt_imgid_t imgid)
+ {
+   // pipe->image borrows its table; keep the cache locked through validation and copying
+@@ -661,6 +989,14 @@ int legacy_params(dt_iop_module_t *self,
+     memcpy(new, old_params, sizeof(dt_iop_colorin_params_v7_t));
+     // existing edits retain the Lab output and its original processing paths
+     new->output_rgb = FALSE;
++    // a locally patched darktable stored Adobe DNG camera profiles (.dcp) as
++    // type 27 before upstream assigned 27 to the DNG forward matrix; those
++    // edits carry the .dcp file name, upstream's never carry a file name
++    const size_t fnlen = strnlen(new->filename, sizeof(new->filename));
++    if(new->type == DT_COLORSPACE_FORWARD_MATRIX
++       && fnlen > 4
++       && !g_ascii_strcasecmp(new->filename + fnlen - 4, ".dcp"))
++      new->type = DT_COLORSPACE_DCP;
+     *new_params = new;
+     *new_params_size = sizeof(*new);
+     *new_version = 8;
+@@ -692,41 +1028,70 @@ void cleanup_global(dt_iop_module_so_t *self)
+   self->data = NULL;
+ }
+ 
++static gboolean _conf_only_camera_profiles(void)
++{
++  return dt_conf_key_exists("plugins/darkroom/colorin/only_camera_profiles")
++    ? dt_conf_get_bool("plugins/darkroom/colorin/only_camera_profiles") : TRUE;
++}
++
++// case-insensitive substring
++static gboolean _strcasestr(const char *haystack, const char *needle)
++{
++  if(!haystack || !needle || !needle[0]) return FALSE;
++  gchar *h = g_ascii_strdown(haystack, -1);
++  gchar *n = g_ascii_strdown(needle, -1);
++  const gboolean found = strstr(h, n) != NULL;
++  g_free(h);
++  g_free(n);
++  return found;
++}
++
++// camera-specific profiles (.icc files from color/in and .dcp profiles) are
++// hidden when they don't mention the image's camera; built-in colorspaces
++// always show
++static gboolean _profile_matches_camera(dt_iop_module_t *self,
++                                        const dt_colorspaces_color_profile_t *prof)
++{
++  if(prof->type != DT_COLORSPACE_FILE && prof->type != DT_COLORSPACE_DCP)
++    return TRUE;
++  const dt_image_t *img = &self->dev->image_storage;
++  if(!img->camera_makermodel[0] && !img->camera_model[0]) return TRUE;
++  const char *base = prof->filename[0] ? g_strrstr(prof->filename, "/") : NULL;
++  base = base ? base + 1 : prof->filename;
++  if(img->camera_makermodel[0]
++     && (_strcasestr(prof->name, img->camera_makermodel)
++         || _strcasestr(base, img->camera_makermodel)))
++    return TRUE;
++  if(img->camera_model[0]
++     && (_strcasestr(prof->name, img->camera_model)
++         || _strcasestr(base, img->camera_model)))
++    return TRUE;
++  return FALSE;
++}
++
+ static void _profile_changed(GtkWidget *widget, dt_iop_module_t *self)
+ {
+   DT_GUARD_GUI_UPDATE();
+   dt_iop_request_focus(self);
+   dt_iop_colorin_params_t *p = self->params;
+-  dt_iop_colorin_gui_data_t *g = self->gui_data;
+-  int pos = dt_bauhaus_combobox_get(widget);
+-  GList *prof;
+-  if(pos < g->n_image_profiles)
+-    prof = g->image_profiles;
+-  else
+-  {
+-    prof = darktable.color_profiles->profiles;
+-    pos -= g->n_image_profiles;
+-  }
+-  for(; prof; prof = g_list_next(prof))
+-  {
+-    dt_colorspaces_color_profile_t *pp = prof->data;
+-    if(pp->in_pos == pos)
+-    {
+-      const gboolean old_look = p->type == DT_COLORSPACE_FORWARD_MATRIX
+-                                || p->type == DT_COLORSPACE_DNG_LOOK;
+-      const gboolean new_look = pp->type == DT_COLORSPACE_FORWARD_MATRIX
+-                                || pp->type == DT_COLORSPACE_DNG_LOOK;
+-      p->type = pp->type;
+-      memcpy(p->filename, pp->filename, sizeof(p->filename));
+-      dt_dev_add_history_item(darktable.develop, self, TRUE);
+-      // top-only sync would leave dng_look's enablement stale on the other pipes
+-      if(old_look != new_look)
+-        dt_dev_pipe_synch_all(self->dev);
+-
+-      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
+-                              DT_COLORSPACES_PROFILE_TYPE_INPUT);
+-      return;
+-    }
++  // the list may be filtered by camera, so entries carry their profile
++  const dt_colorspaces_color_profile_t *pp = dt_bauhaus_combobox_get_data(widget);
++  if(pp)
++  {
++    const gboolean old_look = p->type == DT_COLORSPACE_FORWARD_MATRIX
++                              || p->type == DT_COLORSPACE_DNG_LOOK;
++    const gboolean new_look = pp->type == DT_COLORSPACE_FORWARD_MATRIX
++                              || pp->type == DT_COLORSPACE_DNG_LOOK;
++    p->type = pp->type;
++    memcpy(p->filename, pp->filename, sizeof(p->filename));
++    dt_dev_add_history_item(darktable.develop, self, TRUE);
++    // top-only sync would leave dng_look's enablement stale on the other pipes
++    if(old_look != new_look)
++      dt_dev_pipe_synch_all(self->dev);
++
++    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
++                            DT_COLORSPACES_PROFILE_TYPE_INPUT);
++    return;
+   }
+   // should really never happen.
+   dt_print(DT_DEBUG_ALWAYS,
+@@ -907,26 +1272,8 @@ int process_cl(dt_iop_module_t *self,
+     return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+   }
+ 
+-  const dt_dev_wb_t *wb = &pipe->wb;
+-  const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc) && d->type != DT_COLORSPACE_LAB;
+   dt_aligned_pixel_t coeffs;
+-  dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
+-
+-  if(corrected)
+-  {
+-    for_four_channels(k)
+-    {
+-      pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
+-      // note: tiling takes care about processed_maximum
+-      pipe->dsc.processed_maximum[k] *= coeffs[k];
+-    }
+-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
+-      pipe, self, devid, roi_in, roi_out, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
+-      dt_colorspaces_get_name(d->type, NULL),
+-      pipe->dsc.temperature.coeffs[0], coeffs[0],
+-      pipe->dsc.temperature.coeffs[1], coeffs[1],
+-      pipe->dsc.temperature.coeffs[2], coeffs[2]);
+-  }
++  _input_correction(self, piece, devid, roi_in, roi_out, coeffs);
+ 
+   // the LittleCMS path as a 3D LUT, as commit_params() allowed it
+   // Lab input has no matrix either, but no transform: colorin_rgb handles it
+@@ -953,6 +1300,7 @@ int process_cl(dt_iop_module_t *self,
+   cl_mem dev_g = NULL, dev_b = NULL, dev_coeffs = NULL;
+   cl_mem dev_corr = NULL;
+   cl_mem dev_hsm = NULL, dev_work = NULL, dev_work_lut = NULL;
++  cl_mem dev_look = NULL, dev_post = NULL;
+   dt_colorspaces_iccprofile_info_cl_t *work_cl = NULL;
+   cl_float *work_lut = NULL;
+ 
+@@ -1014,7 +1362,8 @@ int process_cl(dt_iop_module_t *self,
+                                            (float *)d->unbounded_coeffs);
+   if(dev_coeffs == NULL) goto error;
+ 
+-  const float scale = dt_iop_get_processed_maximum(piece);
++  const float scale = _look_exposure(piece, d);
++  const int keep_highlights = d->use_dcp;
+   const int use_hsm = d->hsm != NULL;
+   float dummy_hsm = 0.0f;
+   const size_t len = use_hsm ? (size_t)d->hue_div * d->sat_div * d->val_div * 3 : 1;
+@@ -1022,6 +1371,21 @@ int process_cl(dt_iop_module_t *self,
+                                                   use_hsm ? d->hsm : &dummy_hsm);
+   if(dev_hsm == NULL) goto error;
+ 
++  // a DCP's LookTable and its handover to color calibration, see _process_dng_look()
++  const int use_look = d->look != NULL;
++  float dummy_look = 0.0f;
++  const size_t look_len = use_look
++    ? (size_t)d->look_hue_div * d->look_sat_div * d->look_val_div * 3 : 1;
++  dev_look = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * look_len,
++                                                   use_look ? d->look : &dummy_look);
++  if(dev_look == NULL) goto error;
++  dt_colormatrix_t post;
++  const int use_post = d->use_dcp && _dcp_cc_handover(self, pipe, post);
++  float post9[9] = { 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f };
++  if(use_post) pack_3xSSE_to_3x3(post, post9);
++  dev_post = dt_opencl_copy_host_to_device_constant(devid, sizeof(post9), post9);
++  if(dev_post == NULL) goto error;
++
+   if(d->output_rgb)
+   {
+     const int clipping = d->nrgb != NULL;
+@@ -1034,7 +1398,10 @@ int process_cl(dt_iop_module_t *self,
+                                          CLARG(blue_mapping), CLARG(dev_coeffs), CLARG(dev_corr),
+                                          CLARG(scale), CLARG(d->hue_div), CLARG(d->sat_div), CLARG(d->val_div),
+                                          CLARG(dev_hsm), CLARG(d->hsm_encode), CLARG(use_hsm), CLARG(d->hdr_transfer),
+-                                         CLARG(clipping), CLARG(dev_work), CLARG(dev_work_lut), CLARG(lab_input));
++                                         CLARG(clipping), CLARG(dev_work), CLARG(dev_work_lut), CLARG(lab_input),
++                                         CLARG(d->look_hue_div), CLARG(d->look_sat_div), CLARG(d->look_val_div),
++                                         CLARG(dev_look), CLARG(d->look_encode), CLARG(use_look),
++                                         CLARG(dev_post), CLARG(use_post), CLARG(keep_highlights));
+   }
+   else
+   {
+@@ -1045,7 +1412,10 @@ int process_cl(dt_iop_module_t *self,
+                                          CLARG(dev_g), CLARG(dev_b),
+                                          CLARG(blue_mapping), CLARG(dev_coeffs), CLARG(dev_corr),
+                                          CLARG(scale), CLARG(d->hue_div), CLARG(d->sat_div), CLARG(d->val_div),
+-                                         CLARG(dev_hsm), CLARG(d->hsm_encode), CLARG(use_hsm), CLARG(d->hdr_transfer));
++                                         CLARG(dev_hsm), CLARG(d->hsm_encode), CLARG(use_hsm), CLARG(d->hdr_transfer),
++                                         CLARG(d->look_hue_div), CLARG(d->look_sat_div), CLARG(d->look_val_div),
++                                         CLARG(dev_look), CLARG(d->look_encode), CLARG(use_look),
++                                         CLARG(dev_post), CLARG(use_post), CLARG(keep_highlights));
+   }
+ error:
+   dt_ioppr_free_iccprofile_params_cl(&work_cl, &work_lut, &dev_work, &dev_work_lut);
+@@ -1057,6 +1427,8 @@ error:
+   dt_opencl_release_mem_object(dev_coeffs);
+   dt_opencl_release_mem_object(dev_corr);
+   dt_opencl_release_mem_object(dev_hsm);
++  dt_opencl_release_mem_object(dev_look);
++  dt_opencl_release_mem_object(dev_post);
+   return err;
+ }
+ #endif
+@@ -1541,7 +1913,7 @@ static void _process_rgb_matrix(const dt_iop_colorin_data_t *const d,
+       copy_pixel(linear, cam);
+     }
+     linear[3] = in[4*k+3];
+-    if(d->hsm)
++    if(_look_stage(d))
+       copy_pixel(out + 4*k, linear);
+     else
+       dt_ioppr_encode_rgb(linear, out + 4*k, d->work_profile);
+@@ -1561,27 +1933,9 @@ void process(dt_iop_module_t *self,
+     return;
+ 
+   dt_dev_pixelpipe_t *pipe = piece->pipe;
+-  const dt_dev_wb_t *wb = &pipe->wb;
+   const dt_iop_colorin_data_t *const d = piece->data;
+-  const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc) && d->type != DT_COLORSPACE_LAB;
+   dt_aligned_pixel_t coeffs;
+-  dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
+-
+-  if(corrected)
+-  {
+-    for_four_channels(k)
+-    {
+-      pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
+-      // note: tiling takes care about processed_maximum
+-      pipe->dsc.processed_maximum[k] *= coeffs[k];
+-    }
+-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
+-      pipe, self, DT_DEVICE_CPU, roi_in, roi_out, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
+-      dt_colorspaces_get_name(d->type, NULL),
+-      pipe->dsc.temperature.coeffs[0], coeffs[0],
+-      pipe->dsc.temperature.coeffs[1], coeffs[1],
+-      pipe->dsc.temperature.coeffs[2], coeffs[2]);
+-  }
++  _input_correction(self, piece, DT_DEVICE_CPU, roi_in, roi_out, coeffs);
+ 
+   const gboolean blue_mapping =
+     d->blue_mapping && dt_image_is_matrix_correction_supported(&pipe->image);
+@@ -1632,14 +1986,17 @@ void process(dt_iop_module_t *self,
+     DT_OMP_FOR()
+     for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
+     {
+-      if(d->hsm) dt_ioppr_decode_rgb(out + 4*k, out + 4*k, d->work_profile);
++      if(_look_stage(d)) dt_ioppr_decode_rgb(out + 4*k, out + 4*k, d->work_profile);
+       out[4*k+3] = in[4*k+3];
+     }
+   }
+ 
+-  if(d->hsm)
++  if(_look_stage(d))
+   {
+-    _process_dng_look((float *)ovoid, roi_in->width, roi_in->height, d, dt_iop_get_processed_maximum(piece));
++    dt_colormatrix_t post;
++    const gboolean handover = d->use_dcp && _dcp_cc_handover(self, pipe, post);
++    _process_dng_look((float *)ovoid, roi_in->width, roi_in->height, d,
++                      _look_exposure(piece, d), handover ? post : NULL);
+   }
+ }
+ 
+@@ -1682,6 +2039,10 @@ void commit_params(dt_iop_module_t *self,
+   g_free(d->hsm);
+   d->hsm = NULL;
+   d->hue_div = d->sat_div = d->val_div = d->hsm_encode = 0;
++  g_free(d->look);
++  d->look = NULL;
++  d->look_hue_div = d->look_sat_div = d->look_val_div = d->look_encode = 0;
++  d->use_dcp = FALSE;
+ 
+   d->blue_mapping = p->blue_mapping;
+ 
+@@ -1776,6 +2137,16 @@ void commit_params(dt_iop_module_t *self,
+     }
+     dt_image_cache_read_release(cimg);
+   }
++  if(type == DT_COLORSPACE_DCP)
++  {
++    // an unreadable profile falls back like a missing DNG forward matrix
++    if(!_commit_dcp(d, pipe))
++    {
++      dt_control_log(_("DNG camera profile `%s' can't be used, falling back to the embedded matrix"),
++                     d->filename);
++      type = DT_COLORSPACE_EMBEDDED_MATRIX;
++    }
++  }
+   if(type == DT_COLORSPACE_FORWARD_MATRIX)
+   {
+     if(dt_is_valid_colormatrix(pipe->image.dng_forward_matrix[0]))
+@@ -2034,6 +2405,9 @@ void commit_params(dt_iop_module_t *self,
+       memset(d->rgb_lmatrix, 0, sizeof(d->rgb_lmatrix));
+   }
+ 
++  // a DCP's output depends on color calibration's adaptation, see pixelpipe_cache.c
++  pipe->dcp_cc_coupling = d->use_dcp;
++
+   // commit color profiles to pipeline
+   if(!d->output_rgb)
+     dt_ioppr_set_pipe_work_profile_info(self->dev, piece->pipe, d->type_work,
+@@ -2057,6 +2431,10 @@ void init_pipe(dt_iop_module_t *self,
+   d->xform_nrgb_out = NULL;
+   d->clut = NULL;
+   d->hsm = NULL;
++  d->look = NULL;
++  d->use_dcp = FALSE;
++  d->dcp = NULL;
++  d->dcp_filename[0] = '\0';
+ }
+ 
+ void cleanup_pipe(dt_iop_module_t *self,
+@@ -2082,6 +2460,8 @@ void cleanup_pipe(dt_iop_module_t *self,
+   }
+ 
+   g_free(d->hsm);
++  g_free(d->look);
++  dt_dcp_free(d->dcp);
+   dt_free_align(d->clut);
+   dt_free_align(piece->data);
+   piece->data = NULL;
+@@ -2098,6 +2478,20 @@ void gui_update(dt_iop_module_t *self)
+ 
+   dt_bauhaus_combobox_set(g->clipping_combobox, p->normalize);
+ 
++  if(g->camera_filter_btn)
++  {
++    g_signal_handlers_block_matched(g->camera_filter_btn, G_SIGNAL_MATCH_DATA,
++                                    0, 0, NULL, NULL, self);
++    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->camera_filter_btn),
++                                 _conf_only_camera_profiles());
++    g_signal_handlers_unblock_matched(g->camera_filter_btn, G_SIGNAL_MATCH_DATA,
++                                      0, 0, NULL, NULL, self);
++  }
++  // refill both profile lists first: the entry for the active input profile
++  // must be present even when the camera filter would hide it, and the
++  // work list must be repopulated before its selection below
++  update_profile_list(self);
++
+   // working profile
+   int idx = -1;
+   for(const GList *prof = darktable.color_profiles->profiles;
+@@ -2124,37 +2518,9 @@ void gui_update(dt_iop_module_t *self)
+   }
+   dt_bauhaus_combobox_set(g->work_combobox, idx);
+ 
+-  for(const GList *prof = g->image_profiles;
+-      prof;
+-      prof = g_list_next(prof))
+-  {
+-    dt_colorspaces_color_profile_t *pp = prof->data;
+-    if(pp->type == p->type
+-       && (pp->type != DT_COLORSPACE_FILE
+-           || dt_colorspaces_is_profile_equal(pp->filename, p->filename)))
+-    {
+-      dt_bauhaus_combobox_set(g->profile_combobox, pp->in_pos);
+-      return;
+-    }
+-  }
+-
+-  for(const GList *prof = darktable.color_profiles->profiles;
+-      prof;
+-      prof = g_list_next(prof))
+-  {
+-    dt_colorspaces_color_profile_t *pp = prof->data;
+-    if(pp->in_pos > -1
+-       && pp->type == p->type
+-       && (pp->type != DT_COLORSPACE_FILE
+-           || dt_colorspaces_is_profile_equal(pp->filename, p->filename)))
+-    {
+-      dt_bauhaus_combobox_set(g->profile_combobox, pp->in_pos + g->n_image_profiles);
+-      return;
+-    }
+-  }
+-  dt_bauhaus_combobox_set(g->profile_combobox, 0);
+-
+-  dt_print(DT_DEBUG_PIPE, "[gui colorin] using default instead of `%s'",
++  dt_bauhaus_combobox_set(g->profile_combobox, MAX(g->profile_sel_idx, 0));
++  if(g->profile_sel_idx < 0)
++    dt_print(DT_DEBUG_PIPE, "[gui colorin] using default instead of `%s'",
+              dt_colorspaces_get_name(p->type, p->filename));
+ }
+ 
+@@ -2534,16 +2900,39 @@ static void update_profile_list(dt_iop_module_t *self)
+ 
+   // update the gui
+   dt_bauhaus_combobox_clear(g->profile_combobox);
++  g->profile_sel_idx = -1;
++
++  const dt_iop_colorin_params_t *p = self->params;
++  const gboolean only_camera = _conf_only_camera_profiles();
++  int idx_in = 0;
+ 
+   for(GList *l = g->image_profiles; l; l = g_list_next(l))
+   {
+     dt_colorspaces_color_profile_t *prof = l->data;
+-    dt_bauhaus_combobox_add(g->profile_combobox, prof->name);
++    dt_bauhaus_combobox_add_full(g->profile_combobox, prof->name,
++                                 DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
++                                 prof, NULL, TRUE);
++    if(g->profile_sel_idx < 0 && prof->type == p->type)
++      g->profile_sel_idx = idx_in;
++    idx_in++;
+   }
+   for(GList *l = darktable.color_profiles->profiles; l; l = g_list_next(l))
+   {
+     dt_colorspaces_color_profile_t *prof = l->data;
+-    if(prof->in_pos > -1) dt_bauhaus_combobox_add(g->profile_combobox, prof->name);
++    if(prof->in_pos <= -1) continue;
++    const gboolean is_current =
++      prof->type == p->type
++      && ((prof->type != DT_COLORSPACE_FILE && prof->type != DT_COLORSPACE_DCP)
++          || dt_colorspaces_is_profile_equal(prof->filename, p->filename));
++    // hide camera-specific profiles of other cameras, but never the active one
++    if(only_camera && !is_current && !_profile_matches_camera(self, prof))
++      continue;
++    dt_bauhaus_combobox_add_full(g->profile_combobox, prof->name,
++                                 DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
++                                 prof, NULL, TRUE);
++    if(g->profile_sel_idx < 0 && is_current)
++      g->profile_sel_idx = idx_in;
++    idx_in++;
+   }
+ 
+   // working profile
+@@ -2569,6 +2958,17 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
+         on ? "blue mode detected in colorin module" : NULL);
+ }
+ 
++static void _camera_filter_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
++{
++  dt_iop_colorin_gui_data_t *g = self->gui_data;
++  dt_conf_set_bool("plugins/darkroom/colorin/only_camera_profiles",
++                   gtk_toggle_button_get_active(btn));
++  ++darktable.gui->reset;
++  update_profile_list(self);
++  dt_bauhaus_combobox_set(g->profile_combobox, MAX(g->profile_sel_idx, 0));
++  --darktable.gui->reset;
++}
++
+ void gui_init(dt_iop_module_t *self)
+ {
+   // pthread_mutex_lock(&darktable.plugin_threadsafe);
+@@ -2582,7 +2982,19 @@ void gui_init(dt_iop_module_t *self)
+   g->work_combobox = dt_bauhaus_combobox_new(self);
+   dt_bauhaus_widget_set_label(g->work_combobox, NULL, N_("working profile"));
+ 
+-  self->widget = dt_gui_vbox(g->profile_combobox, g->work_combobox);
++  g->camera_filter_btn =
++    gtk_check_button_new_with_label(_("only profiles for this camera"));
++  gtk_widget_set_tooltip_text
++    (g->camera_filter_btn,
++     _("hide .icc/.dcp input profiles whose name does not mention\n"
++       "this image's camera model; built-in colorspaces always show"));
++  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->camera_filter_btn),
++                               _conf_only_camera_profiles());
++  g_signal_connect(G_OBJECT(g->camera_filter_btn), "toggled",
++                   G_CALLBACK(_camera_filter_toggled), self);
++
++  self->widget = dt_gui_vbox(g->profile_combobox, g->camera_filter_btn,
++                             g->work_combobox);
+ 
+   dt_bauhaus_combobox_set(g->profile_combobox, 0);
+   // We do not set the tooltip for the input profile widget because
+-- 
+2.56.1
+

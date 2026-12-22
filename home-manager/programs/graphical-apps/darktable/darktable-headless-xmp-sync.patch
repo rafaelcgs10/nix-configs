@@ -1,8 +1,21 @@
+From df3c4efa01b782000e730d0afd14ce47615beea1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 16:03:51 +0100
+Subject: [PATCH] headless xmp sync
+
+---
+ src/common/image.c    |  27 +++
+ src/common/image.h    |   5 +
+ src/control/crawler.c | 390 ++++++++++++++++++++++++++++++++++++++++++
+ src/control/crawler.h |  14 ++
+ src/main.c            |  60 +++++++
+ 5 files changed, 496 insertions(+)
+
 diff --git a/src/common/image.c b/src/common/image.c
-index 4b58292..b0775ed 100644
+index c5f1986..7af3b9a 100644
 --- a/src/common/image.c
 +++ b/src/common/image.c
-@@ -1819,6 +1819,33 @@ static int _image_read_duplicates(const uint32_t id,
+@@ -2197,6 +2197,33 @@ static int _image_read_duplicates(const uint32_t id,
    return count_xmps_processed;
  }
  
@@ -37,10 +50,10 @@ index 4b58292..b0775ed 100644
                                           const char *filename,
                                           const gboolean override_ignore_nonraws,
 diff --git a/src/common/image.h b/src/common/image.h
-index 546af12..cc7478b 100644
+index 93bb2cd..778daca 100644
 --- a/src/common/image.h
 +++ b/src/common/image.h
-@@ -469,6 +469,11 @@ int dt_image_get_xmp_rating(const dt_image_t *img);
+@@ -567,6 +567,11 @@ int dt_image_get_xmp_rating(const dt_image_t *img);
  int dt_image_get_xmp_rating_from_flags(const int flags);
  /** finds all xmp duplicates for the given image in the database. */
  GList* dt_image_find_duplicates(const char* filename);
@@ -53,19 +66,18 @@ index 546af12..cc7478b 100644
  dt_imgid_t dt_image_get_id_full_path(const gchar *filename);
  /** get image id by film_id and filename */
 diff --git a/src/control/crawler.c b/src/control/crawler.c
-index 8bdd5de..c687d10 100644
+index ef7fe65..cb9e6a0 100644
 --- a/src/control/crawler.c
 +++ b/src/control/crawler.c
-@@ -27,6 +27,8 @@
- #include "common/database.h"
+@@ -28,6 +28,7 @@
  #include "common/debug.h"
  #include "common/history.h"
-+#include "common/film.h"
+ #include "common/film.h"
 +#include "imageio/imageio_common.h"
  #include "common/image.h"
  #include "control/conf.h"
  #include "control/control.h"
-@@ -1489,6 +1491,395 @@ static gchar* str_time_delta(const int time_delta)
+@@ -1440,6 +1441,395 @@ static gchar* str_time_delta(const int time_delta)
    return g_strdup_printf(_("%id %02dh %02dm %02ds"), days, hours, minutes, seconds);
  }
  
@@ -487,7 +499,7 @@ index 06e9c21..f872d93 100644
  void dt_update_thumbs_thread(void *ptr);
  void dt_set_backthumb_time(const double offset);
 diff --git a/src/main.c b/src/main.c
-index 1ea77a1..8e276b1 100644
+index 0666af9..4b6d385 100644
 --- a/src/main.c
 +++ b/src/main.c
 @@ -21,8 +21,10 @@
@@ -566,3 +578,6 @@ index 1ea77a1..8e276b1 100644
    if(dt_init(argc, argv, TRUE, TRUE, NULL))
    {
      if(dt_gimpmode())
+-- 
+2.56.1
+

@@ -1,26 +1,14 @@
-{ pkgs, lib, config, inputs, pkgsUnstable, spektrafilmPackages, ...}:
+{ pkgs, lib, config, inputs, pkgsUnstable, pkgsDarktable, ...}:
 
 let
-  # `darktable-spektrafilm-ai` is a symlinkJoin wrapper (it runtime-links the
-  # spektrafilm data pack and AI models) around the real darktable build, which
-  # it exposes through passthru as `.basePackage`. We patch that base to add a
-  # headless `--sync-xmp` mode that reconciles updated XMP sidecars into the
-  # library database without launching the GUI (darktable-headless-xmp-sync.patch).
-  # The data pack and AI models are already linked declaratively via home.file
-  # below, so the runtime wrapper is redundant here and we use the patched base
-  # package directly — one build, used for both the GUI and the sync timer.
-  darktable-xmp-sync =
-    spektrafilmPackages.darktable-spektrafilm-ai.basePackage.overrideAttrs (old: {
-      patches = (old.patches or [ ]) ++ [
-        ./darktable-headless-xmp-sync.patch
-        # native Adobe DNG camera profile (.dcp) support in the input color
-        # profile module: put .dcp files in ~/.config/darktable/color/dcp/
-        # and pick them like any input profile. The profile tone curve is
-        # deliberately not applied, so agx/sigmoid keep owning tone, and the
-        # white balance / color calibration modules are untouched.
-        ./darktable-dcp-support.patch
-      ];
-    });
+  # darktable master with the headless `--sync-xmp` mode and native DCP input
+  # profiles, see darktable/package.nix. Built on the fixed-rev nixpkgs-darktable,
+  # so it only rebuilds when that file is bumped by hand. One build, used for both
+  # the GUI and the sync timer. The spektrafilm data pack and AI models are
+  # linked declaratively via home.file below.
+  darktable-xmp-sync = pkgsDarktable.callPackage ./darktable/package.nix { };
+  darktableDataPack = pkgs.callPackage ./darktable/data-pack.nix { };
+  darktableAiModels = pkgs.callPackage ./darktable/ai-models.nix { };
 
   # darktable is GTK3, which cannot do Wayland fractional scaling: on
   # bbstation's 150% output the compositor advertises integer scale 2, GTK
@@ -252,15 +240,12 @@ in
     pkgsUnstable.lmstudio
     pkgs.nicotine-plus
 
-    # darktable built from upstream master (native C spektrafilm module),
-    # patched to add the headless `--sync-xmp` mode driven by the systemd
-    # timer below, and wrapped to run the GUI on X11 (see darktable-x11).
-    # Replaces the stock pkgsDarktable.darktable; the runtime data pack and
-    # AI models are linked in via home.file below.
+    # darktable built from upstream master (darktable/package.nix): headless
+    # `--sync-xmp` mode for the systemd timer below, native DCP input
+    # profiles, wrapped to run the GUI on X11 (see darktable-x11). The
+    # spektrafilm data pack and AI models are linked in via home.file below.
     darktable-x11
     dtSync # `dt-sync` command: run the sync with a live progress bar
-    spektrafilmPackages.spektrafilm
-    spektrafilmPackages.spektrafilm-art
     pkgs.vkdt
     pkgs.digikam
     pkgsUnstable.rapidraw
@@ -302,15 +287,14 @@ in
   # comes from the pack derivation so it tracks pack bumps automatically.
   # (Moved from ~/.config/darktable in the 2026-08 module update: packs now
   # resolve via g_get_user_data_dir(), next to the AI models below.)
-  home.file.".local/share/darktable/spektrafilm/packs/${spektrafilmPackages.spektrafilm-data-pack.lutHash}".source =
-    spektrafilmPackages.spektrafilm-data-pack;
+  home.file.".local/share/darktable/spektrafilm/packs/${darktableDataPack.lutHash}".source =
+    darktableDataPack;
 
   # Offline AI models for darktable's AI modules (denoise / upscale / object
-  # masking). The fork reports version 5.8.0, which has no auto-download match,
+  # masking). The master build reports version 5.8.0, which has no auto-download match,
   # so we bundle them here and link them into darktable's models dir (read-only;
   # darktable only scans it). Not used by spektrafilm itself.
-  home.file.".local/share/darktable/models".source =
-    spektrafilmPackages.darktable-ai-models;
+  home.file.".local/share/darktable/models".source = darktableAiModels;
 
   home.file.".local/share/darktable/raster-masks/.keep".text = "";
 
@@ -459,16 +443,17 @@ in
     }
 
     if [ -f "$config_file" ] && ! ${pkgs.procps}/bin/pgrep -f 'bin/darktable$' >/dev/null; then
-      # OpenCL on every host whose device darktable-cltest reports usable:
-      # NVIDIA on bbstation, rusticl on the thinkpad's AMD iGPU. darktable
-      # falls back to the CPU on OpenCL errors. Known risk, accepted
-      # 2026-11-24: on 2026-09-05 rusticl on the thinkpad hard-reset the GPU
-      # mid-render ("amdgpu: context lost", SIGABRT in darktable:cs0,
-      # gdb-confirmed while opening a duplicate in darkroom), which no
-      # fallback catches. If that comes back, require 'nvidia' in the probe
-      # again to keep the thinkpad on the CPU.
+      # OpenCL only where the usable device is NVIDIA (bbstation); the
+      # thinkpad's AMD iGPU (rusticl) stays on the CPU. rusticl there hangs
+      # the compute ring mid-render ("amdgpu: The CS has cancelled because
+      # the context is lost", SIGABRT in darktable:cs0), which no fallback
+      # catches: first seen 2026-09-05, and again on 2026-12-19 with darktable
+      # master, reproducibly in denoiseprofile on the RP's CR3s. With the
+      # 2026-09 build the looser probe (accepted 2026-11-24) still left
+      # opencl=FALSE there; master uses rusticl out of the box.
       cl_probe="$(darktable-cltest --conf opencl=TRUE 2>&1 || true)"
-      if printf '%s' "$cl_probe" | ${pkgs.gnugrep}/bin/grep -q 'is AVAILABLE and ENABLED'; then
+      if printf '%s' "$cl_probe" | ${pkgs.gnugrep}/bin/grep -qi 'nvidia' \
+         && printf '%s' "$cl_probe" | ${pkgs.gnugrep}/bin/grep -q 'is AVAILABLE and ENABLED'; then
         set_key opencl TRUE
       else
         set_key opencl FALSE

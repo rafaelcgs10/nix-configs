@@ -15,7 +15,9 @@
 # Two lanes: the daily timer (Sun-Fri) only moves the cheap, well-cached
 # inputs listed in dailyInputs below; the Saturday timer runs a full
 # `nix flake update`, letting the compile-heavy inputs (doom-emacs stack,
-# affinity-nix, spektrafilm darktable) move once a week instead of daily.
+# affinity-nix) move once a week instead of daily. darktable (master build,
+# home-manager/programs/graphical-apps/darktable) moves on neither lane: its
+# source rev and nixpkgs-darktable base are both pinned and bumped by hand.
 #
 # nix-configs-revert is the failure path: when nixos-upgrade fails WITHOUT
 # having switched generations (i.e. the new lock does not even build), its
@@ -46,11 +48,11 @@ let
   # Inputs the daily run is allowed to move. Everything NOT listed here sits
   # on the weekly lane (Saturday full update) because a bump forces hours of
   # local compilation: nix-doom-emacs-unstraightened (+ its emacs-overlay/
-  # doomemacs graph, ~120 uncached emacs packages), affinity-nix (multi-GB
-  # wine prefix rebuild) and spektrafilm-art-darktable (full darktable
-  # compile). Measured over 30 days those three moved 22/9/5 times and
-  # caused nearly all local build time, while the inputs below are either
-  # Hydra/cachix-cached or trivial to build.
+  # doomemacs graph, ~120 uncached emacs packages) and affinity-nix
+  # (multi-GB wine prefix rebuild). Measured over 30 days those moved 22/9
+  # times and, with the darktable input since removed, caused nearly all
+  # local build time, while the inputs below are either Hydra/cachix-cached
+  # or trivial to build.
   # nixpkgs-darktable/-isabelle are pinned to fixed revs in
   # flake.nix, so listing them would be a no-op; they are left out.
   dailyInputs = [

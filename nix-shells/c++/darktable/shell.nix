@@ -50,6 +50,7 @@ pkgs.mkShell {
   # potrace by absolute path but forgets to add its include dir to the target.
   buildInputs = with pkgs; [
     potrace # src/common/ras2vect.c -> #include <potracelib.h>
+    libarchive # required by master's CMake since late 2026, even with USE_AI=OFF
   ];
 
   # Belt-and-suspenders: emit compile_commands.json even if you forget the flag.
