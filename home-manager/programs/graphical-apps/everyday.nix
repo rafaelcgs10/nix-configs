@@ -38,7 +38,12 @@ in
     pkgs.seahorse
     pkgs.freerdp
     pkgs.xdotool
-    pkgs.anki
+    # Upstream's official Linux release, repackaged: on the binary cache and
+    # independent of nixpkgs' Python set, which broke the from-source `anki`
+    # in Dec 2026 (orjson became a meteorjson wrapper its offline uv install
+    # can't resolve: NixOS/nixpkgs#608259). It bundles its own Qt, so it does
+    # not pick up Plasma's style -- the trade for never compiling Anki here.
+    pkgs.anki-bin
     pkgs.srandrd
     pkgs.zoom-us              # picks up libpw-v4l2 via global LD_PRELOAD in home.nix
     signal-desktop            # wrapped above: --password-store=gnome-libsecret

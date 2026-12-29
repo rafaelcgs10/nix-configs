@@ -197,8 +197,8 @@
                 # stable Qt 6 apps: Plasma's Qt plugins (KDE style, colours,
                 # file dialog) are built for unstable's newer Qt, which an
                 # older Qt refuses to load, so these would look and pick
-                # files unlike the rest of the desktop.
-                "anki"
+                # files unlike the rest of the desktop. (anki-bin is not
+                # listed: it bundles its own Qt, so the stable one is fine.)
                 "calibre"
                 "dolphin-emu"
                 "qalculate-qt"

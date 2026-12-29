@@ -97,7 +97,13 @@ let
   '';
 in
 python3Packages.buildPythonApplication {
-  pname = "withoutbg-inference";
+  # Not the repo name: pyproject.toml calls the project `withoutbg-openweights`,
+  # and nixpkgs' pythonMetadataCheckPhase requires pname/version to match the
+  # installed .dist-info. The repo, the systemd units (extras.nix) and the
+  # `withoutbg-inference-server` binary keep the repo's name; nothing keys on
+  # pname. If a source bump fails that phase again, re-read [project] name and
+  # version in pyproject.toml rather than setting dontCheckPythonMetadata.
+  pname = "withoutbg-openweights";
   version = "3.0.0";
   pyproject = true;
 

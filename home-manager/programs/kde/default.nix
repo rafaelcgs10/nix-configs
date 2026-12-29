@@ -351,7 +351,7 @@ in
       "video/x-msvideo" "video/mpeg" "video/ogg" "video/x-flv" "video/3gpp"
       "video/x-ms-wmv" "video/mp2t"
     ]
-    // for "okularApplication_pdf.desktop" [ "application/pdf" ]
+    // for "okularApplication_pdf.desktop" [ "application/pdf" "application/epub" ]
     // for "org.kde.ark.desktop" [
       "application/zip" "application/x-tar" "application/gzip"
       "application/x-compressed-tar" "application/x-bzip2-compressed-tar"
