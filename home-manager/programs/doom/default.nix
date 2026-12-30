@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   # LanguageTool English n-gram data. `null` disables it (the server then
@@ -14,7 +14,8 @@ let
     hash = ngramsEnHash;
   };
   # --languageModel expects <dir>/en/{1grams,2grams,3grams}.
-  languagetoolNgrams = if ngramsEnHash == null then null else
+  languagetoolNgrams =
+    if !config.languagetool.ngrams.enable || ngramsEnHash == null then null else
     pkgs.runCommand "languagetool-ngrams-en-20150817" {
       nativeBuildInputs = [ pkgs.unzip ];
     } ''
@@ -24,6 +25,8 @@ let
     '';
 in
 {
+  imports = [ ./ngrams.nix ];
+
   # Doom Emacs via nix-doom-emacs-unstraightened. The config in ./doom.d and
   # its entire package set are built into the Nix store, so there is no
   # ~/.config/emacs clone, ~/.doom-local, or `doom sync`. Unstraightened stores

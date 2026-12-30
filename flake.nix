@@ -13,6 +13,14 @@
 
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
 
+    # Prebuilt linux-surface kernels for bbtablet, so the Surface Go never has
+    # to compile one. Deliberately NOT given `inputs.nixpkgs.follows`: the
+    # module evaluates the kernel from its own pinned nixpkgs/nixos-hardware
+    # (see its pins.nix), and that is exactly what makes the store path hash
+    # match the published cache. Pointing it at our nixpkgs would change the
+    # derivation and silently turn every rebuild back into a local compile.
+    surface-kernel-cache.url = "github:Fourthstruck/nixos-surface-kernel-cache";
+
     winapps.url = "github:winapps-org/winapps/main";
 
     home-manager = {

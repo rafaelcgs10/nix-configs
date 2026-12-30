@@ -10,49 +10,85 @@
       # linux-surface patched kernel, Kaby Lake CPU/GPU bits, ath10k WiFi
       # firmware override, SSD profile and Surface-specific power tuning.
       inputs.nixos-hardware.nixosModules.microsoft-surface-go
+      # Prebuilt stock linux-surface kernels, so this tablet never compiles one.
+      # Sets boot.kernelPackages with mkForce, overriding the nixos-hardware
+      # module above, and registers its own GitHub Releases substituter plus
+      # signing key in nix.settings.
+      inputs.surface-kernel-cache.nixosModules.default
     ];
 
-  # Pin the LTS variant of the linux-surface kernel.
-  # Note: do NOT also set boot.kernelPackages here — the surface module
-  # owns the kernel and the two would conflict.
-  hardware.microsoft-surface.kernelVersion = "longterm";
+  # Stock linux-surface kernel, cached. "stable" rather than "longterm"
+  # because the cache only publishes the stable variant -- asking for
+  # longterm here would evaluate to an uncached derivation and send the
+  # Surface Go back to compiling its own kernel for hours.
+  #
+  # Note: do NOT also set boot.kernelPackages here. The surface-kernel-cache
+  # module owns it (mkForce) and the two would conflict.
+  hardware.microsoft-surface.kernelVersion = "stable";
 
-  # IPU3 camera fixes layered on top of the linux-surface 6.19.8 kernel.
-  # All three are needed together to actually get a working stream:
+
+  hardware.surface-kernel-cache = {
+    enable = true;
+    # Default is surface-pro-9; this is a Surface Go 1.
+    target = "surface-go";
+  };
+
+  # The cached kernel is evaluated by surface-kernel-cache's own pinned
+  # nixpkgs (26.05), while this flake is on 26.11. Our 26.11 copy of
+  # nixos/modules/hardware/device-tree.nix defaults hardware.deviceTree.enable
+  # to `config.boot.kernelPackages.kernel.buildDTBs`, an attribute the older
+  # pinned nixpkgs does not set, so merely evaluating that default throws
+  # "attribute 'buildDTBs' missing". Defining the option explicitly means the
+  # default is never forced. Device trees are an ARM/embedded concern and this
+  # is x86_64, so false is also simply correct here.
+  hardware.deviceTree.enable = false;
+
+  # Same cross-version cause: 26.11's top-level.nix defaults
+  # system.boot.loader.kernelFile to `config.boot.kernelPackages.kernel.target`,
+  # which the 26.05-pinned kernel also lacks. "bzImage" is the correct value on
+  # x86_64. Both options are defined rather than the kernel being overridden,
+  # deliberately: overriding the derivation would change its store path and
+  # lose the cache hit this whole arrangement exists for.
+  system.boot.loader.kernelFile = "bzImage";
+
+  # IPU3 camera fixes: all three local kernel patches have been dropped,
+  # because the 6.18 longterm kernel already carries them upstream.
   #
-  # 1. dw9719-add-i2c-device-id — re-adds the i2c_device_id table that
-  #    upstream 6.19 dropped. On Surface, ipu_bridge instantiates the VCM
-  #    as a plain I2C device with no ACPI/OF companion, so without this
-  #    table the driver never binds, the OV8865 sub-notifier never
-  #    completes, and (because v4l2-async completes hierarchically) the
-  #    whole CIO2 notifier stalls — libcamera sees zero cameras.
+  # Keeping them broke the build on the 26.11 bump. The ov8865
+  # program-mode patch failed outright ("Hunk #3 FAILED at 2625") since
+  # upstream's ov8865_s_stream() now does the same thing, and the dw9719
+  # patch applied only "with fuzz", which would have added a second,
+  # conflicting dw9719_id_table.
+  #
+  # What upstream has instead, verified against git.kernel.org v6.18.69:
+  #
+  # 1. dw9719 — drivers/media/i2c/dw9719.c now ships an i2c_device_id
+  #    table ({ "dw9719" }, { "dw9761" }) and sets .id_table on the
+  #    driver, so the VCM still binds when ipu_bridge instantiates it as a
+  #    plain I2C device with no ACPI/OF companion -- which is all the
+  #    local patch was for. Upstream identifies the chip by reading the
+  #    DW9719_INFO register (DW9719_ID 0xF1 / DW9761_ID 0xF4) rather than
+  #    from driver_data, so the local patch's .driver_data entries and its
+  #    DW9718S/DW9800K models have no counterpart here: it was written
+  #    against a newer multi-chip variant of the driver.
   #    Source: https://lore.kernel.org/all/20260326174909.2746696-1-sakari.ailus@linux.intel.com/
-  #    Tracked: https://github.com/linux-surface/linux-surface/pull/2123
   #
-  # 2 & 3. ov8865-program-mode-on-stream-start / ov8865-drop-pm-ref-on-stream-fail.
-  #    Once enumeration works, streaming still stalls with "payload length
-  #    is X, received Y" in dmesg and `cam` hangs. Root cause: ov8865 only
-  #    writes its sensor registers in the runtime-PM resume handler, while
-  #    ipu_bridge gives the VCM a DL_FLAG_PM_RUNTIME link to the sensor.
-  #    WirePlumber (and any libcamera consumer) holding the VCM subdev open
-  #    pins the sensor runtime-active, so set_fmt() changes never reach
-  #    the hardware — the sensor keeps streaming the previously-programmed
-  #    mode while CIO2 expects the newly negotiated one.
+  # 2 & 3. ov8865 — ov8865_s_stream() now reprograms the sensor on stream
+  #    start unconditionally:
+  #        if (enable) {
+  #                ret = ov8865_sensor_init(sensor);
+  #                if (!ret)
+  #                        ret = __v4l2_ctrl_handler_setup(&sensor->ctrls.handler);
+  #        }
+  #    That fixes the "payload length is X, received Y" stall without
+  #    needing the local patch's hw_mode tracking, and the following
+  #    `if (ret || !enable) pm_runtime_put(sensor->dev);` is exactly what
+  #    ov8865-drop-pm-ref-on-stream-fail added.
   #    Tracked: https://github.com/linux-surface/linux-surface/pull/2169
-  boot.kernelPatches = [
-    {
-      name = "dw9719-add-i2c-device-id";
-      patch = ./patches/dw9719-add-i2c-device-id.patch;
-    }
-    {
-      name = "ov8865-program-mode-on-stream-start";
-      patch = ./patches/ov8865-program-mode-on-stream-start.patch;
-    }
-    {
-      name = "ov8865-drop-pm-ref-on-stream-fail";
-      patch = ./patches/ov8865-drop-pm-ref-on-stream-fail.patch;
-    }
-  ];
+  #
+  # If the camera regresses after a future kernel bump, diff those two
+  # files against the patches in git history (removed in this commit)
+  # before re-adding anything.
 
   boot.initrd.availableKernelModules = [ "xhci_pci" "nvme" "usbhid" "usb_storage" "sd_mod" "rtsx_pci_sdmmc" ];
   boot.initrd.kernelModules = [ ];

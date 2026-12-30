@@ -18,6 +18,10 @@
     # update the lock, so bbtablet keeps receiving it -- just on a manual pull.
   ];
 
+  # No LanguageTool n-grams here: the 8.3 GiB download does not fit on this
+  # tablet (108 GiB disk, ~93% full) and exhausted it mid-rebuild.
+  languagetool.ngrams.enable = false;
+
   home.file.".config/autostart/synology-drive.desktop" = {
     force = true;
     text = ''

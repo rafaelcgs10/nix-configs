@@ -801,6 +801,7 @@
         "nixpkgs2511": "nixpkgs2511",
         "plasma-manager": "plasma-manager",
         "stylix": "stylix",
+        "surface-kernel-cache": "surface-kernel-cache",
         "winapps": "winapps"
       }
     },
@@ -835,6 +836,21 @@
         "owner": "nix-community",
         "ref": "release-26.11",
         "repo": "stylix",
+        "type": "github"
+      }
+    },
+    "surface-kernel-cache": {
+      "locked": {
+        "lastModified": 1797938008,
+        "narHash": "sha256-opwX6O46YEAkh8skVujPafduwi3qSg/45W/cpOeOhmU=",
+        "owner": "Fourthstruck",
+        "repo": "nixos-surface-kernel-cache",
+        "rev": "4fd6c251e0e9fb56a925c0c8101fe2aa95bfae12",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Fourthstruck",
+        "repo": "nixos-surface-kernel-cache",
         "type": "github"
       }
     },
